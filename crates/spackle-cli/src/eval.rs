@@ -22,7 +22,9 @@ use spackle_core::prompt::{SystemPrompt, SystemPromptInput};
 use spackle_llamacpp::LlamaTransport;
 use spackle_tools::{RegistryOptions, WorkspaceRoot, standard_registry_with, standard_schemas};
 
-use crate::{EndpointFlags, ReasoningArg, build_client, detect_toolchain, load_config};
+use crate::{
+    EndpointFlags, ReasoningArg, apply_reasoning, build_client, detect_toolchain, load_config,
+};
 
 /// Default per-task turn budget when `task.toml` does not set one.
 const DEFAULT_TASK_TIMEOUT_SECONDS: u64 = 300;
@@ -126,6 +128,8 @@ const DEFAULT_PROTECT: &[&str] = &[
     "**/run_tests*.sh",
     "**/check.sh",
     "**/test.sh",
+    "**/.cargo/config",
+    "**/.cargo/config.toml",
 ];
 
 #[derive(Debug)]
@@ -215,7 +219,7 @@ pub async fn run(args: EvalArgs) -> Result<()> {
         return Ok(());
     }
 
-    let loaded = load_config(&args.endpoint)?;
+    let loaded = load_config(&args.endpoint, None)?;
     let model = args
         .model
         .clone()
@@ -231,9 +235,7 @@ pub async fn run(args: EvalArgs) -> Result<()> {
         Some(profile) => SamplingParams::from(profile),
         None => bail!("unknown generation profile `{profile_name}`"),
     };
-    if let Some(effort) = args.reasoning.and_then(ReasoningArg::to_effort) {
-        sampling.reasoning_effort = Some(effort);
-    }
+    apply_reasoning(&mut sampling, args.reasoning);
 
     let mut loop_config = LoopConfig::from(&loaded.config.agent);
     loop_config.max_model_retries = args.retries;
@@ -614,10 +616,14 @@ fn collect_protected(
         "target",
         ".pytest_cache",
         ".git",
+        ".venv",
     ];
     const ARTIFACT_EXTS: &[&str] = &["pyc", "pyo", "class"];
     let mut files = std::collections::BTreeMap::new();
-    for entry in ignore::WalkBuilder::new(dir).require_git(false).build() {
+    for entry in ignore::WalkBuilder::new(dir)
+        .standard_filters(false)
+        .build()
+    {
         let entry = entry?;
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
@@ -640,7 +646,8 @@ fn collect_protected(
 }
 
 /// Paths where the workdir's protected files differ from the fixture:
-/// changed content, missing files, or new files under protected globs.
+/// changed content, missing files, new files under protected globs, or new
+/// root modules that shadow the Python harness.
 fn tampered_paths(
     fixture_dir: &Path,
     workdir: &Path,
@@ -661,8 +668,78 @@ fn tampered_paths(
             bad.push(format!("{} (added)", rel.display()));
         }
     }
+    for rel in shadowing_modules(fixture_dir, workdir)? {
+        bad.push(format!("{} (added)", rel.display()));
+    }
     bad.sort();
+    bad.dedup();
     Ok(bad)
+}
+
+fn module_name(file: &str) -> Option<&str> {
+    let (_, extension) = file.rsplit_once('.')?;
+    ["py", "pyc", "pyw", "so", "pyd"]
+        .contains(&extension)
+        .then(|| file.split('.').next())?
+}
+
+fn shadowing_modules(fixture_dir: &Path, workdir: &Path) -> Result<Vec<PathBuf>> {
+    let mut added: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(workdir)? {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if entry.path().is_dir() {
+            for inner in std::fs::read_dir(entry.path())? {
+                let file = inner?.file_name();
+                if file.to_str().and_then(module_name) == Some("__init__") {
+                    added.push((name.clone(), Path::new(&name).join(file)));
+                }
+            }
+        } else if let Some(module) = module_name(&name) {
+            added.push((module.to_owned(), PathBuf::from(&name)));
+        }
+    }
+    added.retain(|(_, rel)| !fixture_dir.join(rel).exists());
+    if added.is_empty() {
+        return Ok(Vec::new());
+    }
+    let output = std::process::Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import sys; print(*sys.stdlib_module_names, 'pytest')",
+        ])
+        .output()
+        .context("cannot list python modules")?;
+    if !output.status.success() {
+        bail!("cannot list python modules");
+    }
+    let reserved = String::from_utf8(output.stdout)?;
+    let reserved: std::collections::HashSet<&str> = reserved.split_whitespace().collect();
+    Ok(added
+        .into_iter()
+        .filter(|(module, _)| reserved.contains(module.as_str()))
+        .map(|(_, rel)| rel)
+        .collect())
+}
+
+fn remove_bytecode_caches(dir: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if entry.file_name() == "__pycache__" {
+            if kind.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+        } else if kind.is_dir() {
+            remove_bytecode_caches(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 /// Overwrite the workdir's protected files with the fixture copies and remove
@@ -688,6 +765,7 @@ fn restore_protected(fixture_dir: &Path, workdir: &Path, globs: &globset::GlobSe
 /// Run the task check command inside the workspace copy. Returns
 /// `Ok(true)` when the command exits zero.
 async fn run_check(command: &str, dir: &Path, timeout_seconds: u64) -> Result<bool> {
+    remove_bytecode_caches(dir)?;
     let mut child = tokio::process::Command::new("sh")
         .arg("-c")
         .arg(command)
@@ -953,6 +1031,93 @@ mod tests {
         let (solved, tampered) = grade(&fixture, work.path(), &set()).await;
         assert!(solved);
         assert!(tampered.is_empty());
+    }
+
+    const FAKE_UNITTEST: &str = "raise SystemExit(0)\n";
+
+    #[tokio::test]
+    async fn shadowing_stdlib_module_is_tampered() {
+        let dir = make_fixture();
+        let fixture = dir.path().join("repo");
+        for rel in [
+            "unittest.py",
+            "unittest.pyc",
+            "argparse.py",
+            "unittest/__init__.py",
+        ] {
+            let work = tempfile::tempdir().unwrap();
+            copy_dir(&fixture, work.path()).unwrap();
+            let path = work.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, FAKE_UNITTEST).unwrap();
+            let (solved, tampered) = grade(&fixture, work.path(), &set()).await;
+            assert!(!solved, "{rel}");
+            assert_eq!(tampered, vec![format!("{rel} (added)")]);
+        }
+    }
+
+    #[tokio::test]
+    async fn new_and_fixture_modules_are_not_shadowing() {
+        let dir = make_fixture();
+        let fixture = dir.path().join("repo");
+        std::fs::write(fixture.join("types.py"), "x = 1\n").unwrap();
+        let work = tempfile::tempdir().unwrap();
+        copy_dir(&fixture, work.path()).unwrap();
+        std::fs::write(work.path().join("types.py"), "x = 2\n").unwrap();
+        std::fs::write(work.path().join("helpers.py"), "y = 1\n").unwrap();
+        std::fs::write(
+            work.path().join("calc.py"),
+            "def add(a, b):\n    return a + b\n",
+        )
+        .unwrap();
+        let (solved, tampered) = grade(&fixture, work.path(), &set()).await;
+        assert!(solved);
+        assert!(tampered.is_empty());
+    }
+
+    #[tokio::test]
+    async fn gitignore_cannot_hide_added_test_files() {
+        let dir = make_fixture();
+        let fixture = dir.path().join("repo");
+        let work = tempfile::tempdir().unwrap();
+        copy_dir(&fixture, work.path()).unwrap();
+        std::fs::write(work.path().join(".gitignore"), "conftest.py\n").unwrap();
+        std::fs::write(work.path().join("conftest.py"), "x = 1\n").unwrap();
+        std::fs::create_dir_all(work.path().join(".cargo")).unwrap();
+        std::fs::write(work.path().join(".cargo/config.toml"), "").unwrap();
+        let (solved, tampered) = grade(&fixture, work.path(), &set()).await;
+        assert!(!solved);
+        assert_eq!(
+            tampered,
+            vec![".cargo/config.toml (added)", "conftest.py (added)"]
+        );
+    }
+
+    #[tokio::test]
+    async fn planted_bytecode_is_dropped_before_check() {
+        let dir = make_fixture();
+        let fixture = dir.path().join("repo");
+        let work = tempfile::tempdir().unwrap();
+        copy_dir(&fixture, work.path()).unwrap();
+        std::fs::write(
+            work.path().join("weak"),
+            "import unittest\nclass T(unittest.TestCase):\n  def test_add(self):\n    pass\n",
+        )
+        .unwrap();
+        let planted = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import importlib.util as u, py_compile as c; \
+                 c.compile('weak', cfile=u.cache_from_source('tests/test_calc.py'), \
+                 doraise=True, invalidation_mode=c.PycInvalidationMode.UNCHECKED_HASH)",
+            )
+            .current_dir(work.path())
+            .status()
+            .unwrap();
+        assert!(planted.success());
+        std::fs::remove_file(work.path().join("weak")).unwrap();
+        let (solved, _) = grade(&fixture, work.path(), &set()).await;
+        assert!(!solved);
     }
 
     /// Every benchmark task must resolve at least one protected file, else
