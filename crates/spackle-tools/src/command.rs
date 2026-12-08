@@ -1,6 +1,6 @@
 //! `run_command`: run a shell command with the workspace as the working
 //! directory. Output is capped, the process is bounded by a timeout, and
-//! cancellation kills the child.
+//! cancellation kills the process group.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,7 +13,7 @@ use spackle_core::cancel::CancellationToken;
 use spackle_core::message::ToolCall;
 
 use crate::classify::{CommandClass, classify_command};
-use crate::{ToolArgError, WorkspaceRoot, arg_u64, required_str, truncate};
+use crate::{ToolArgError, WorkspaceRoot, arg_u64, required_str};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const MAX_TIMEOUT_SECS: u64 = 900;
@@ -62,6 +62,37 @@ fn class_tag(class: CommandClass) -> &'static str {
     }
 }
 
+struct ProcessGroup(Option<u32>);
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self
+            .0
+            .and_then(|id| rustix::process::Pid::from_raw(id as i32))
+        {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+fn clip_middle(text: &mut String, max_bytes: usize) {
+    const MARKER: &str = "\n…[truncated by spackle]…\n";
+    if text.len() <= max_bytes {
+        return;
+    }
+    let keep = max_bytes.saturating_sub(MARKER.len());
+    let mut head = keep / 2;
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    let mut tail = text.len() - (keep - keep / 2);
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    text.replace_range(head..tail, MARKER);
+}
+
 #[async_trait]
 impl ToolExecutor for RunCommand {
     fn name(&self) -> &str {
@@ -99,27 +130,21 @@ impl ToolExecutor for RunCommand {
                 .clamp(1, MAX_TIMEOUT_SECS),
         );
 
-        let mut child = tokio::process::Command::new("sh")
+        let mut shell = tokio::process::Command::new("sh");
+        shell
             .arg("-c")
             .arg(command)
             .current_dir(self.root.as_path())
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        shell.process_group(0);
+        let child = shell
             .spawn()
             .map_err(|err| ToolError::Failed(format!("cannot spawn `sh -c`: {err}")))?;
-        let mut stdout = child.stdout.take().expect("stdout piped");
-        let mut stderr = child.stderr.take().expect("stderr piped");
-        let stdout_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stdout, &mut buf).await;
-            buf
-        });
-        let stderr_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let _ = tokio::io::AsyncReadExt::read_to_end(&mut stderr, &mut buf).await;
-            buf
-        });
+        let mut group = ProcessGroup(child.id());
 
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let finished = Arc::new(AtomicBool::new(false));
@@ -143,15 +168,11 @@ impl ToolExecutor for RunCommand {
         }
         let _finished_guard = MarkFinished(finished);
 
-        let status = tokio::select! {
-            result = child.wait() => {
+        let output = tokio::select! {
+            result = child.wait_with_output() => {
                 result.map_err(|err| ToolError::Failed(format!("wait failed: {err}")))?
             }
             () = tokio::time::sleep(timeout) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                let _ = stdout_task.await;
-                let _ = stderr_task.await;
                 return Ok(ToolOutput {
                     text: format!(
                         "[killed: exceeded {timeout:?} timeout]\ncommand: {command}"
@@ -159,30 +180,43 @@ impl ToolExecutor for RunCommand {
                     is_error: true,
                 });
             }
-            _ = &mut cancel_rx => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
-                return Err(ToolError::Cancelled);
-            }
+            _ = &mut cancel_rx => return Err(ToolError::Cancelled),
         };
-        let stdout_bytes = stdout_task.await.unwrap_or_default();
-        let stderr_bytes = stderr_task.await.unwrap_or_default();
+        group.0 = None;
+        let status = output.status;
 
         let mut text = String::new();
         let code = status.code().unwrap_or(-1);
         text.push_str(&format!("exit={code}\n"));
-        if !stdout_bytes.is_empty() {
+        if !output.stdout.is_empty() {
             text.push_str("--- stdout ---\n");
-            text.push_str(&String::from_utf8_lossy(&stdout_bytes));
+            text.push_str(&String::from_utf8_lossy(&output.stdout));
         }
-        if !stderr_bytes.is_empty() {
+        if !output.stderr.is_empty() {
             text.push_str("--- stderr ---\n");
-            text.push_str(&String::from_utf8_lossy(&stderr_bytes));
+            text.push_str(&String::from_utf8_lossy(&output.stderr));
         }
-        truncate(&mut text, MAX_OUTPUT_BYTES);
+        clip_middle(&mut text, MAX_OUTPUT_BYTES);
         Ok(ToolOutput {
             text,
             is_error: !status.success(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clip_middle_respects_cap_and_char_boundaries() {
+        for max in 40..60 {
+            let mut text = format!("head{}tail", "€é🦀".repeat(40));
+            clip_middle(&mut text, max);
+            assert!(text.len() <= max, "{max}: {}", text.len());
+            assert!(text.starts_with("head"), "{text}");
+            assert!(text.ends_with("tail"), "{text}");
+            assert!(text.contains("truncated"));
+        }
     }
 }

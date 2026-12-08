@@ -142,6 +142,7 @@ fn collect_entries(
         .git_exclude(true)
         .require_git(false)
         .follow_links(false)
+        .filter_entry(|entry| entry.file_name() != ".git")
         .build();
     for result in walker {
         if out.len() >= max {

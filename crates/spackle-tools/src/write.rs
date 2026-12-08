@@ -55,9 +55,21 @@ impl WriteFile {
             std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent directory")
         })?;
         std::fs::create_dir_all(parent)?;
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        let existing = std::fs::metadata(target)
+            .ok()
+            .map(|meta| meta.permissions());
+        let mut builder = tempfile::Builder::new();
+        #[cfg(unix)]
+        if existing.is_none() {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o666));
+        }
+        let mut temp = builder.tempfile_in(parent)?;
         use std::io::Write;
         temp.write_all(content)?;
+        if let Some(permissions) = existing {
+            temp.as_file().set_permissions(permissions)?;
+        }
         temp.as_file().sync_all()?;
         temp.persist(target).map_err(|err| err.error)?;
         Ok(())

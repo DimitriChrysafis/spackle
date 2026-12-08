@@ -1,5 +1,7 @@
 //! Integration tests for the sandboxed workspace tools.
 
+use std::os::unix::fs::PermissionsExt;
+
 use serde_json::{Value, json};
 use spackle_core::agent::{ToolExecutor, ToolOutput};
 use spackle_core::cancel::CancellationToken;
@@ -120,6 +122,29 @@ async fn list_files_glob_filters() {
     assert!(!out.text.contains("b.py"));
 }
 
+#[tokio::test]
+async fn list_files_excludes_git_dir() {
+    let (_dir, root) = workspace();
+    for dir in [".git/objects", "sub/.git", ".github"] {
+        std::fs::create_dir_all(root.as_path().join(dir)).unwrap();
+    }
+    std::fs::write(root.as_path().join(".git/HEAD"), "x").unwrap();
+    std::fs::write(root.as_path().join("sub/.git/HEAD"), "x").unwrap();
+    std::fs::write(root.as_path().join(".github/ci.yml"), "x").unwrap();
+    std::fs::write(root.as_path().join(".gitignore"), "target\n").unwrap();
+    let tool = ListFiles::new(root);
+    let out = run(&tool, &call("list_files", json!({}))).await.unwrap();
+    assert!(
+        !out.text
+            .lines()
+            .any(|line| line.split('/').any(|part| part == ".git")),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains(".github/ci.yml"), "{}", out.text);
+    assert!(out.text.contains(".gitignore"));
+}
+
 // --- grep -----------------------------------------------------------------
 
 #[tokio::test]
@@ -156,6 +181,19 @@ async fn grep_rejects_bad_regex() {
     let tool = Grep::new(root);
     let result = run(&tool, &call("grep", json!({"pattern": "(((("}))).await;
     assert!(result.is_err());
+}
+
+#[tokio::test]
+async fn grep_excludes_git_dir() {
+    let (_dir, root) = workspace();
+    std::fs::create_dir_all(root.as_path().join(".git")).unwrap();
+    std::fs::write(root.as_path().join(".git/config"), "needle\n").unwrap();
+    std::fs::write(root.as_path().join("a.txt"), "needle\n").unwrap();
+    let tool = Grep::new(root);
+    let out = run(&tool, &call("grep", json!({"pattern": "needle"})))
+        .await
+        .unwrap();
+    assert_eq!(out.text, "a.txt:1:needle\n");
 }
 
 // --- write_file / edit_file -----------------------------------------------
@@ -307,6 +345,129 @@ async fn read_guard_blocks_blind_edits_until_read() {
     .expect("new files never need a prior read");
 }
 
+fn mode(path: &std::path::Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
+#[tokio::test]
+async fn edit_and_overwrite_preserve_file_mode() {
+    let (_dir, root) = workspace();
+    let script = root.as_path().join("run.sh");
+    std::fs::write(&script, "echo one\n").unwrap();
+    let editor = EditFile::new(root.clone(), None);
+    let writer = WriteFile::new(root, None);
+    for bits in [0o755, 0o600, 0o664] {
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(bits)).unwrap();
+        std::fs::write(&script, "echo one\n").unwrap();
+        run(
+            &editor,
+            &call(
+                "edit_file",
+                json!({"path": "run.sh", "old_text": "one", "new_text": "two"}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mode(&script), bits, "edit {bits:o}");
+        run(
+            &writer,
+            &call("write_file", json!({"path": "run.sh", "content": "x\n"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mode(&script), bits, "overwrite {bits:o}");
+    }
+}
+
+#[tokio::test]
+async fn write_new_file_gets_default_mode() {
+    let (_dir, root) = workspace();
+    let reference = root.as_path().join("reference.txt");
+    std::fs::write(&reference, "x").unwrap();
+    let tool = WriteFile::new(root.clone(), None);
+    run(
+        &tool,
+        &call(
+            "write_file",
+            json!({"path": "new/file.txt", "content": "x"}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mode(&root.as_path().join("new/file.txt")), mode(&reference));
+}
+
+#[tokio::test]
+async fn edit_rejects_non_utf8() {
+    let (_dir, root) = workspace();
+    let path = root.as_path().join("latin1.txt");
+    std::fs::write(&path, b"caf\xe9\nold\n").unwrap();
+    let tool = EditFile::new(root, None);
+    let err = run(
+        &tool,
+        &call(
+            "edit_file",
+            json!({"path": "latin1.txt", "old_text": "old", "new_text": "new"}),
+        ),
+    )
+    .await
+    .expect_err("non-UTF-8 must fail");
+    assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"caf\xe9\nold\n");
+}
+
+#[tokio::test]
+async fn edit_matches_crlf_files_and_keeps_crlf() {
+    let (_dir, root) = workspace();
+    let path = root.as_path().join("dos.txt");
+    let tool = EditFile::new(root, None);
+    for (old, new) in [
+        ("one\ntwo", "1\n2"),
+        ("one\r\ntwo", "1\r\n2"),
+        ("one\r\ntwo", "1\n2"),
+    ] {
+        std::fs::write(&path, "one\r\ntwo\r\nthree\r\n").unwrap();
+        run(
+            &tool,
+            &call(
+                "edit_file",
+                json!({"path": "dos.txt", "old_text": old, "new_text": new}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"1\r\n2\r\nthree\r\n");
+    }
+    run(
+        &tool,
+        &call(
+            "edit_file",
+            json!({"path": "dos.txt", "old_text": "three", "new_text": "3\n4"}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"1\r\n2\r\n3\r\n4\r\n");
+}
+
+#[tokio::test]
+async fn edit_stays_exact_on_mixed_line_endings() {
+    let (_dir, root) = workspace();
+    let path = root.as_path().join("mixed.txt");
+    std::fs::write(&path, "a\r\nb\nc\n").unwrap();
+    let tool = EditFile::new(root, None);
+    run(
+        &tool,
+        &call(
+            "edit_file",
+            json!({"path": "mixed.txt", "old_text": "b\nc", "new_text": "B\nC"}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"a\r\nB\nC\n");
+}
+
 // --- run_command ----------------------------------------------------------
 
 #[tokio::test]
@@ -375,6 +536,70 @@ async fn run_command_output_is_bounded() {
     .unwrap();
     assert!(out.text.len() < 80 * 1024, "output must be capped");
     assert!(out.text.contains("truncated"));
+}
+
+const GRANDCHILD: &str = "sh -c 'sleep 2; touch survived' &";
+
+async fn assert_grandchild_died(root: &WorkspaceRoot, start: std::time::Instant) {
+    assert!(start.elapsed() < std::time::Duration::from_millis(1900));
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(!root.as_path().join("survived").exists());
+}
+
+#[tokio::test]
+async fn run_command_timeout_kills_process_group() {
+    let (_dir, root) = workspace();
+    let tool = RunCommand::new(root.clone());
+    for tail in ["wait", "true"] {
+        let start = std::time::Instant::now();
+        let out = run(
+            &tool,
+            &call(
+                "run_command",
+                json!({"command": format!("{GRANDCHILD} {tail}"), "timeout_seconds": 1}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(out.text.contains("killed"), "{tail}: {}", out.text);
+        assert_grandchild_died(&root, start).await;
+    }
+}
+
+#[tokio::test]
+async fn run_command_cancel_kills_process_group() {
+    let (_dir, root) = workspace();
+    let tool = RunCommand::new(root.clone());
+    let cancel = CancellationToken::new();
+    let cancel2 = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        cancel2.cancel();
+    });
+    let start = std::time::Instant::now();
+    let command = format!("{GRANDCHILD} wait");
+    let result = tool
+        .execute(&call("run_command", json!({"command": command})), cancel)
+        .await;
+    assert!(matches!(
+        result,
+        Err(spackle_core::agent::ToolError::Cancelled)
+    ));
+    assert_grandchild_died(&root, start).await;
+}
+
+#[tokio::test]
+async fn run_command_truncation_keeps_head_and_tail() {
+    let (_dir, root) = workspace();
+    let tool = RunCommand::new(root);
+    let command = "echo first; seq 1 200000; echo boom >&2; exit 1";
+    let out = run(&tool, &call("run_command", json!({"command": command})))
+        .await
+        .unwrap();
+    assert!(out.text.len() <= 64 * 1024);
+    assert!(out.text.starts_with("exit=1\n--- stdout ---\nfirst\n"));
+    assert!(out.text.contains("truncated"));
+    assert!(out.text.ends_with("--- stderr ---\nboom\n"));
 }
 
 #[tokio::test]

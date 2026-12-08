@@ -100,11 +100,6 @@ impl ToolExecutor for EditFile {
                 "old_text must not be empty; to create a file use write_file".to_owned(),
             ));
         }
-        if old_text == new_text {
-            return Err(ToolError::Failed(
-                "old_text and new_text are identical; nothing to change".to_owned(),
-            ));
-        }
         let resolved = match self.root.resolve_existing(path) {
             Ok(path) => path,
             Err(error) => return Err(ToolError::Failed(error.to_string())),
@@ -138,8 +133,24 @@ impl ToolExecutor for EditFile {
                 "{path} looks binary (contains NUL); not editing"
             )));
         }
-        let before = String::from_utf8_lossy(&before).into_owned();
-        let occurrences = before.matches(old_text).count();
+        let before = String::from_utf8(before)
+            .map_err(|_| ToolError::Failed(format!("{path} is not valid UTF-8; not editing")))?;
+        let newlines = before.matches('\n').count();
+        let crlf = newlines > 0 && newlines == before.matches("\r\n").count();
+        let line_endings = |text: &str| {
+            if crlf {
+                text.replace("\r\n", "\n").replace('\n', "\r\n")
+            } else {
+                text.to_owned()
+            }
+        };
+        let (old_text, new_text) = (line_endings(old_text), line_endings(new_text));
+        if old_text == new_text {
+            return Err(ToolError::Failed(
+                "old_text and new_text are identical; nothing to change".to_owned(),
+            ));
+        }
+        let occurrences = before.matches(&old_text).count();
         if occurrences == 0 {
             return Err(ToolError::Failed(format!(
                 "old_text not found in {path}; re-read the file and match its \
@@ -152,7 +163,7 @@ impl ToolExecutor for EditFile {
                  context to make it unique, or set replace_all"
             )));
         }
-        let after = before.replace(old_text, new_text);
+        let after = before.replace(&old_text, &new_text);
         if cancel.is_cancelled() {
             return Err(ToolError::Cancelled);
         }
