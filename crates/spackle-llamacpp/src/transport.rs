@@ -86,7 +86,7 @@ struct StepAssembler {
     timings: Option<Timings>,
     finish_reason: Option<String>,
     started: Instant,
-    first_token: Option<Instant>,
+    first_token: Option<Duration>,
 }
 
 impl StepAssembler {
@@ -173,7 +173,7 @@ impl StepAssembler {
 
     fn mark_first_token(&mut self) {
         if self.first_token.is_none() {
-            self.first_token = Some(self.started);
+            self.first_token = Some(self.started.elapsed());
         }
     }
 
@@ -189,7 +189,7 @@ impl StepAssembler {
             tool_calls,
             usage: self.usage.unwrap_or_default(),
             timings: self.timings.unwrap_or_default(),
-            first_token_ms: self.first_token.map(|at| at.elapsed().as_millis() as u64),
+            first_token_ms: self.first_token.map(|after| after.as_millis() as u64),
         }
     }
 }
@@ -260,6 +260,7 @@ impl InferenceTransport for LlamaTransport {
         }
         let _finished_guard = MarkFinished(finished);
 
+        let mut done = false;
         'stream: loop {
             tokio::select! {
                 biased;
@@ -275,6 +276,7 @@ impl InferenceTransport for LlamaTransport {
                         }
                         for payload in parser.feed(&bytes).map_err(ClientError::Sse)? {
                             if payload == "[DONE]" {
+                                done = true;
                                 break 'stream;
                             }
                             let chunk = match serde_json::from_str::<Chunk>(&payload) {
@@ -309,31 +311,40 @@ impl InferenceTransport for LlamaTransport {
         }
 
         // Flush a final event that lacked a trailing blank line.
-        if let Some(payload) = parser.finish()
-            && payload != "[DONE]"
-        {
-            match serde_json::from_str::<Chunk>(&payload) {
-                Ok(chunk) => {
-                    if let Some(stream_error) = &chunk.error {
-                        let message = stream_error
-                            .message
-                            .clone()
-                            .unwrap_or_else(|| "stream error from server".to_owned());
-                        cancel_handle.abort();
-                        return Err(TransportError::Fatal(message));
+        if let Some(payload) = parser.finish() {
+            if payload == "[DONE]" {
+                done = true;
+            } else {
+                match serde_json::from_str::<Chunk>(&payload) {
+                    Ok(chunk) => {
+                        if let Some(stream_error) = &chunk.error {
+                            let message = stream_error
+                                .message
+                                .clone()
+                                .unwrap_or_else(|| "stream error from server".to_owned());
+                            cancel_handle.abort();
+                            return Err(TransportError::Fatal(message));
+                        }
+                        assembler.apply_chunk(&chunk, &events);
                     }
-                    assembler.apply_chunk(&chunk, &events);
-                }
-                Err(err) => {
-                    // An unterminated trailing payload means the connection
-                    // was cut mid-chunk — retryable, unlike a complete SSE
-                    // event with bad JSON (a real protocol violation).
-                    cancel_handle.abort();
-                    return Err(TransportError::Transient(format!(
-                        "stream ended mid-payload: {err}"
-                    )));
+                    Err(err) => {
+                        // An unterminated trailing payload means the connection
+                        // was cut mid-chunk — retryable, unlike a complete SSE
+                        // event with bad JSON (a real protocol violation).
+                        cancel_handle.abort();
+                        return Err(TransportError::Transient(format!(
+                            "stream ended mid-payload: {err}"
+                        )));
+                    }
                 }
             }
+        }
+
+        if !done && assembler.finish_reason.is_none() {
+            cancel_handle.abort();
+            return Err(TransportError::Transient(
+                "stream ended before the response finished".to_owned(),
+            ));
         }
 
         cancel_handle.abort();

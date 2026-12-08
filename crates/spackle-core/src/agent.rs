@@ -431,20 +431,19 @@ impl std::fmt::Display for AgentError {
 
 impl std::error::Error for AgentError {}
 
-fn bounded_output(text: String, limit_bytes: u64) -> String {
-    let bytes = text.as_bytes();
-    if bytes.len() as u64 <= limit_bytes {
+fn bounded_output(mut text: String, limit_bytes: u64) -> String {
+    if text.len() as u64 <= limit_bytes {
         return text;
     }
     // Cut on a char boundary, then label the truncation so the model knows
     // output was elided (never silently).
     let mut end = limit_bytes as usize;
-    while end > 0 && !bytes[end].is_ascii() {
+    while !text.is_char_boundary(end) {
         end -= 1;
     }
-    let mut head = String::from_utf8_lossy(&bytes[..end]).into_owned();
-    head.push_str("\n…[output truncated by spackle; re-run with a narrower range or filters]");
-    head
+    text.truncate(end);
+    text.push_str("\n…[output truncated by spackle; re-run with a narrower range or filters]");
+    text
 }
 
 fn agent_error(
@@ -648,9 +647,10 @@ pub async fn run_turn(
     }
 }
 
-/// Execute a batch of tool calls: read-only calls concurrently (bounded),
-/// mutating calls serialized. Returns per-call results in call order, or
-/// `Err(reason)` for cancellation/loop abort.
+/// Execute a batch of tool calls in the order the model emitted them:
+/// adjacent read-only calls run concurrently (bounded), mutating calls run
+/// alone. Returns per-call results in call order, or `Err(reason)` for
+/// cancellation/loop abort.
 ///
 /// Journal events are emitted per call *in call order* after the batch
 /// completes, keeping the recorded event sequence deterministic even when
@@ -688,6 +688,14 @@ async fn execute_tool_calls(
         async move {
             let (text, is_error) = match executor {
                 None => (format!("unknown tool `{}`", call.name), true),
+                Some(_) if call.arguments.is_string() => (
+                    format!(
+                        "invalid arguments for `{}`, expected a JSON object: {}",
+                        call.name,
+                        call.arguments.as_str().unwrap_or_default()
+                    ),
+                    true,
+                ),
                 Some(executor) => {
                     if executor.requires_approval(&call) {
                         let detail = executor.describe(&call);
@@ -717,24 +725,26 @@ async fn execute_tool_calls(
         }
     };
 
-    let mut readonly_indices: Vec<usize> = Vec::new();
-    let mut mutating_indices: Vec<usize> = Vec::new();
-    for (index, call) in tool_calls.iter().enumerate() {
-        let executor = context.tools.get(&call.name);
-        if executor.is_some_and(|executor| executor.read_only()) {
-            readonly_indices.push(index);
-        } else {
-            mutating_indices.push(index);
-        }
-    }
+    let read_only = |index: usize| {
+        context
+            .tools
+            .get(&tool_calls[index].name)
+            .is_some_and(|executor| executor.read_only())
+    };
+    let indices: Vec<usize> = (0..tool_calls.len()).collect();
 
-    // Read-only calls run concurrently with bounded overlap.
-    {
+    for group in indices.chunk_by(|&a, &b| read_only(a) && read_only(b)) {
+        if cancel.is_cancelled() {
+            return Err("cancelled during tool execution".to_owned());
+        }
+        if !read_only(group[0]) {
+            let (index, text, is_error) = execute_one(group[0]).await;
+            results[index] = Some((text, is_error));
+            continue;
+        }
         let mut wave: futures_util::stream::FuturesUnordered<_> =
             futures_util::stream::FuturesUnordered::new();
-        let mut pending: std::collections::VecDeque<usize> =
-            readonly_indices.iter().copied().collect();
-        while let Some(index) = pending.pop_front() {
+        for &index in group {
             if wave.len() >= context.config.tool_concurrency.max(1)
                 && let Some(finished) = wave.next().await
             {
@@ -752,15 +762,6 @@ async fn execute_tool_calls(
                 return Err("cancelled during tool execution".to_owned());
             }
         }
-    }
-
-    // Mutating calls are serialized, in order.
-    for index in mutating_indices {
-        if cancel.is_cancelled() {
-            return Err("cancelled during tool execution".to_owned());
-        }
-        let (index, text, is_error) = execute_one(index).await;
-        results[index] = Some((text, is_error));
     }
 
     let mut finished = Vec::new();
@@ -1511,6 +1512,171 @@ mod tests {
         let text = transcript[2].text();
         assert!(text.len() < 400, "len={}", text.len());
         assert!(text.contains("truncated"), "{text}");
+    }
+
+    #[test]
+    fn truncation_keeps_multibyte_text_on_a_char_boundary() {
+        for limit in [1024, 1025] {
+            let out = bounded_output("é".repeat(4000), limit);
+            let (head, marker) = out.split_once('\n').expect("marker");
+            assert_eq!(head, "é".repeat(512));
+            assert!(marker.contains("truncated"), "{marker}");
+        }
+        let out = bounded_output("🦙".repeat(10), 3);
+        assert!(out.starts_with('\n'), "{out}");
+    }
+
+    #[tokio::test]
+    async fn tool_calls_observe_writes_in_request_order() {
+        struct Cell {
+            name: &'static str,
+            value: std::sync::Arc<std::sync::Mutex<&'static str>>,
+        }
+        #[async_trait]
+        impl ToolExecutor for Cell {
+            fn name(&self) -> &str {
+                self.name
+            }
+            fn read_only(&self) -> bool {
+                self.name == "read"
+            }
+            async fn execute(
+                &self,
+                _call: &ToolCall,
+                _cancel: CancellationToken,
+            ) -> Result<ToolOutput, ToolError> {
+                let mut value = self.value.lock().expect("lock");
+                if self.name == "edit" {
+                    *value = "new";
+                }
+                Ok(ToolOutput {
+                    text: (*value).to_owned(),
+                    is_error: false,
+                })
+            }
+        }
+        let value = std::sync::Arc::new(std::sync::Mutex::new("old"));
+        let scripted = Scripted::new(vec![
+            result_tools(vec![
+                call("read", serde_json::json!({"i": 1})),
+                call("edit", serde_json::json!({})),
+                call("read", serde_json::json!({"i": 2})),
+            ]),
+            result_stop("done"),
+        ]);
+        let mut registry = ToolRegistry::new();
+        for name in ["read", "edit"] {
+            registry.register(Box::new(Cell {
+                name,
+                value: value.clone(),
+            }));
+        }
+        let gate = DenyAllGate;
+        let ctx = context(&scripted, &registry, &gate, LoopConfig::default());
+        let mut transcript: Vec<Message> = Vec::new();
+        run_turn(
+            &ctx,
+            "ws-test",
+            &mut transcript,
+            Message::user("edit then read"),
+            CancellationToken::new(),
+            sink().0,
+        )
+        .await
+        .expect("completes");
+        let results: Vec<String> = transcript[2..5].iter().map(|m| m.text()).collect();
+        assert_eq!(results, ["old", "new", "new"]);
+    }
+
+    #[tokio::test]
+    async fn adjacent_readonly_calls_still_overlap() {
+        struct Meet(tokio::sync::Barrier);
+        #[async_trait]
+        impl ToolExecutor for Meet {
+            fn name(&self) -> &str {
+                "meet"
+            }
+            fn read_only(&self) -> bool {
+                true
+            }
+            async fn execute(
+                &self,
+                _call: &ToolCall,
+                _cancel: CancellationToken,
+            ) -> Result<ToolOutput, ToolError> {
+                self.0.wait().await;
+                Ok(ToolOutput {
+                    text: "met".to_owned(),
+                    is_error: false,
+                })
+            }
+        }
+        let scripted = Scripted::new(vec![
+            result_tools(vec![
+                call("meet", serde_json::json!({"i": 1})),
+                call("meet", serde_json::json!({"i": 2})),
+            ]),
+            result_stop("done"),
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(Meet(tokio::sync::Barrier::new(2))));
+        let gate = DenyAllGate;
+        let ctx = context(&scripted, &registry, &gate, LoopConfig::default());
+        let mut transcript: Vec<Message> = Vec::new();
+        let turn = run_turn(
+            &ctx,
+            "ws-test",
+            &mut transcript,
+            Message::user("meet"),
+            CancellationToken::new(),
+            sink().0,
+        );
+        tokio::time::timeout(Duration::from_secs(5), turn)
+            .await
+            .expect("calls overlap")
+            .expect("completes");
+    }
+
+    #[tokio::test]
+    async fn invalid_arguments_are_not_executed() {
+        let scripted = Scripted::new(vec![
+            result_tools(vec![
+                call("echo", serde_json::json!("{\"v\":")),
+                call("echo", serde_json::json!({"v": 1})),
+            ]),
+            result_stop("done"),
+        ]);
+        let mut registry = ToolRegistry::new();
+        registry.register(Box::new(EchoTool {
+            name: "echo",
+            read_only: true,
+        }));
+        let gate = DenyAllGate;
+        let ctx = context(&scripted, &registry, &gate, LoopConfig::default());
+        let mut transcript: Vec<Message> = Vec::new();
+        let outcome = run_turn(
+            &ctx,
+            "ws-test",
+            &mut transcript,
+            Message::user("bad json"),
+            CancellationToken::new(),
+            sink().0,
+        )
+        .await
+        .expect("completes");
+        assert!(
+            transcript[2].text().starts_with("invalid arguments"),
+            "{}",
+            transcript[2].text()
+        );
+        assert_eq!(transcript[3].text(), "echo:{\"v\":1}");
+        let errors: Vec<bool> = outcome
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::ToolCallFinished)
+            .filter_map(|event| event.payload["is_error"].as_bool())
+            .collect();
+        assert_eq!(errors, [true, false]);
     }
 
     #[tokio::test]

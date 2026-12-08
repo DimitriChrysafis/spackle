@@ -178,7 +178,11 @@ fn message_wire(system: &str, messages: &[Message]) -> Value {
                                     "id": call.id,
                                     "function": {
                                         "name": call.name,
-                                        "arguments": call.arguments.to_string(),
+                                        "arguments": if call.arguments.is_string() {
+                                            "{}".to_owned()
+                                        } else {
+                                            call.arguments.to_string()
+                                        },
                                     }
                                 })
                             })
@@ -410,43 +414,37 @@ impl ToolCallAssembler {
                 .and_then(|function| function.arguments.clone())
                 && !fragment.is_empty()
             {
-                let call = &mut self.calls[index];
-                let accumulated = match &mut call.arguments {
-                    Value::Null => fragment.clone(),
-                    existing => {
-                        let mut text = existing.as_str().unwrap_or("").to_owned();
-                        text.push_str(fragment);
-                        text
-                    }
-                };
-                // Arguments arrive as a JSON *string* of the object;
-                // parse eagerly when complete, keeping the raw string
-                // otherwise (never fail mid-stream).
-                if let Ok(parsed) = serde_json::from_str::<Value>(&accumulated) {
-                    call.arguments = parsed;
-                } else {
-                    call.arguments = Value::String(accumulated);
+                match &mut self.calls[index].arguments {
+                    Value::String(raw) => raw.push_str(fragment),
+                    other => *other = Value::String(fragment.clone()),
                 }
             }
             let _ = position;
         }
     }
 
-    /// Finalize: normalize any call whose arguments stayed a raw string.
+    /// Finalize: parse the accumulated argument text. Text that is not valid
+    /// JSON stays a `Value::String` so the call is reported as invalid.
     pub fn finish(self) -> Vec<ToolCall> {
         self.calls
             .into_iter()
             .map(|mut call| {
-                if let Value::String(raw) = &call.arguments {
-                    call.arguments = serde_json::from_str::<Value>(raw)
-                        .unwrap_or(Value::Object(Default::default()));
-                }
-                if call.arguments == Value::Null {
-                    call.arguments = Value::Object(Default::default());
-                }
+                call.arguments = match call.arguments {
+                    Value::String(raw) if !raw.trim().is_empty() => parse_arguments(raw),
+                    _ => Value::Object(Default::default()),
+                };
                 call
             })
             .collect()
+    }
+}
+
+fn parse_arguments(raw: String) -> Value {
+    match serde_json::from_str(&raw) {
+        Ok(Value::String(inner)) => serde_json::from_str(&inner).unwrap_or(Value::String(inner)),
+        Ok(Value::Null) => Value::Object(Default::default()),
+        Ok(value) => value,
+        Err(_) => Value::String(raw),
     }
 }
 
@@ -671,6 +669,52 @@ mod tests {
         assert_eq!(calls[0].arguments, json!({"v": 1}));
         assert_eq!(calls[1].id, "call_2");
         assert_eq!(calls[1].arguments, json!({}));
+    }
+
+    fn assemble(items: &[Value]) -> Vec<ToolCall> {
+        let mut assembler = ToolCallAssembler::new("seed".to_owned());
+        for item in items {
+            let delta: Delta =
+                serde_json::from_value(json!({"tool_calls": [item]})).expect("delta");
+            assembler.apply(&delta);
+        }
+        assembler.finish()
+    }
+
+    #[test]
+    fn malformed_arguments_stay_invalid_without_touching_other_calls() {
+        let calls = assemble(&[
+            json!({"id": "a", "function": {"name": "echo", "arguments": "{\"v\":1}"}}),
+            json!({"id": "b", "function": {"name": "list_files", "arguments": "{\"path\":"}}),
+            json!({"id": "c", "function": {"name": "echo"}}),
+        ]);
+        assert_eq!(calls[0].arguments, json!({"v": 1}));
+        assert_eq!(calls[1].arguments, json!("{\"path\":"));
+        assert_eq!(calls[2].arguments, json!({}));
+    }
+
+    #[test]
+    fn trailing_newline_fragment_keeps_arguments() {
+        let calls = assemble(&[
+            json!({"id": "a", "function": {"name": "echo", "arguments": "{\"v\":1}"}}),
+            json!({"function": {"arguments": "\n"}}),
+        ]);
+        assert_eq!(calls[0].arguments, json!({"v": 1}));
+    }
+
+    #[test]
+    fn invalid_arguments_replay_as_an_empty_object() {
+        let message = spackle_core::message::Message::assistant(
+            String::new(),
+            None,
+            vec![ToolCall {
+                id: "call_1".to_owned(),
+                name: "echo".to_owned(),
+                arguments: json!("{\"v\":"),
+            }],
+        );
+        let messages = message_wire("", &[message]);
+        assert_eq!(messages[0]["tool_calls"][0]["function"]["arguments"], "{}");
     }
 
     #[test]

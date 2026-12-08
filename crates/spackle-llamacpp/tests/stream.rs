@@ -10,6 +10,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::StreamExt;
+
 use spackle_core::agent::{
     FinishReason, InferenceRequest, InferenceTransport, SamplingParams, StreamEvent, ToolDefinition,
 };
@@ -546,6 +548,66 @@ async fn truncated_tail_is_transient_not_fatal() {
         matches!(err, spackle_core::agent::TransportError::Transient(_)),
         "{err:?}"
     );
+}
+
+#[tokio::test]
+async fn stream_without_done_or_finish_reason_is_transient() {
+    let base_url = serve_script(vec![text_chunk("partial")]).await;
+    let err = run_infer(&base_url, base_request(), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, spackle_core::agent::TransportError::Transient(_)),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn finish_reason_or_done_alone_completes_the_stream() {
+    let finish = b"data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    for end in [finish.to_vec(), b"data: [DONE]".to_vec()] {
+        let base_url = serve_script(vec![text_chunk("whole"), end]).await;
+        let (result, _) = run_infer(&base_url, base_request(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(result.content, "whole");
+    }
+}
+
+#[tokio::test]
+async fn first_token_time_excludes_the_rest_of_the_stream() {
+    use axum::Router;
+    use axum::body::{Body, Bytes};
+    use axum::routing::post;
+
+    async fn delayed() -> Body {
+        let pieces = [
+            (100, text_chunk("one")),
+            (1000, b"data: [DONE]\n\n".to_vec()),
+        ];
+        Body::from_stream(
+            futures_util::stream::iter(pieces).then(|(delay, piece)| async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                Ok::<_, std::io::Error>(Bytes::from(piece))
+            }),
+        )
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().route("/v1/chat/completions", post(delayed));
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let (result, _) = run_infer(
+        &format!("http://{addr}"),
+        base_request(),
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let first = result.first_token_ms.expect("timed");
+    assert!((100..900).contains(&first), "{first}ms");
 }
 
 // ---------------------------------------------------------------------------
