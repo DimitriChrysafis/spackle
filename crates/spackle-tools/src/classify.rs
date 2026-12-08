@@ -8,16 +8,17 @@
 use std::path::Path;
 
 /// Coarse risk class for a shell command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Variants are ordered from least to most restricted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CommandClass {
     /// Pure read/inspect commands (ls, rg, git status, ...). No approval.
     SafeRead,
     /// Anything else: may mutate the workspace. Maps to `confirmations.writes`.
     Write,
-    /// Removes/overwrites/privileged operations. Maps to `confirmations.destructive`.
-    Destructive,
     /// Touches the network. Maps to `confirmations.network_commands`.
     Network,
+    /// Removes/overwrites/privileged operations. Maps to `confirmations.destructive`.
+    Destructive,
 }
 
 /// Programs that only read. Test/build runners are *not* here: they execute
@@ -56,10 +57,79 @@ const NETWORK: &[&str] = &[
     "apt-get", "mas",
 ];
 
-/// Classify a shell command string. The command is split with shell rules;
-/// anything unparsable falls back to `Write` (ask first).
+/// Classify a shell command string. Each part of a composed command is
+/// classified and the most restricted class wins; composition is at least
+/// `Write`. Anything unparsable falls back to `Write` (ask first).
 #[must_use]
 pub fn classify_command(command: &str) -> CommandClass {
+    let (parts, composed) = split_composed(command.trim());
+    let floor = if composed {
+        CommandClass::Write
+    } else {
+        CommandClass::SafeRead
+    };
+    parts.into_iter().map(classify_simple).fold(floor, Ord::max)
+}
+
+/// Split at unquoted shell operators, attached to words or not. The flag is
+/// set when the command does more than run one program with literal quoting.
+fn split_composed(command: &str) -> (Vec<&str>, bool) {
+    let mut parts = Vec::new();
+    let mut composed = false;
+    let mut start = 0;
+    let mut quote = None;
+    let mut word_start = true;
+    let mut chars = command.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let next = chars.peek().map(|&(_, next)| next);
+        let substitution = c == '`' || c == '$' && next == Some('(');
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+            Some(_) => match c {
+                '"' => quote = None,
+                '\\' => {
+                    chars.next();
+                }
+                _ => composed |= substitution,
+            },
+            None => {
+                composed |= substitution || c == '$' && next == Some('\'');
+                match c {
+                    '\'' | '"' => quote = Some(c),
+                    '\\' => {
+                        if chars.next().is_some_and(|(_, escaped)| escaped == '\n') {
+                            continue;
+                        }
+                    }
+                    '#' if word_start => {
+                        composed = true;
+                        while chars.next_if(|&(_, c)| c != '\n').is_some() {}
+                    }
+                    ';' | '&' | '|' | '<' | '>' | '(' | ')' | '`' | '\n' => {
+                        composed = true;
+                        parts.push(&command[start..at]);
+                        start = at + 1;
+                    }
+                    _ => {}
+                }
+                word_start = matches!(
+                    c,
+                    ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')'
+                );
+                continue;
+            }
+        }
+        word_start = false;
+    }
+    parts.push(&command[start..]);
+    (parts, composed)
+}
+
+fn classify_simple(command: &str) -> CommandClass {
     let Ok(tokens) = shell_words::split(command) else {
         return CommandClass::Write;
     };
@@ -86,21 +156,6 @@ pub fn classify_command(command: &str) -> CommandClass {
     let program = program_name(program);
     let rest: Vec<&str> = tokens[index + 1..].iter().map(String::as_str).collect();
 
-    // Shell composition makes the whole thing unpredictable: `rm x && y`,
-    // `> file`, pipes into sh, etc.
-    let mutating_combinators = ["|", ">", ">>", "&&", "||", ";", "`", "$("];
-    if rest
-        .iter()
-        .any(|token| mutating_combinators.iter().any(|c| token.starts_with(c)))
-        || tokens[index + 1..].iter().any(|t| t.contains("$("))
-    {
-        // A combinator after a safe read is still a write-class command.
-        if DESTRUCTIVE.contains(&program) {
-            return CommandClass::Destructive;
-        }
-        return CommandClass::Write;
-    }
-
     if DESTRUCTIVE.contains(&program) {
         return CommandClass::Destructive;
     }
@@ -125,9 +180,7 @@ pub fn classify_command(command: &str) -> CommandClass {
             Some(_) => CommandClass::Write,
             None => CommandClass::SafeRead,
         },
-        _ if SAFE_READ.contains(&program) && rest.iter().all(|t| !t.contains("$(")) => {
-            CommandClass::SafeRead
-        }
+        _ if SAFE_READ.contains(&program) => CommandClass::SafeRead,
         _ => CommandClass::Write,
     }
 }
@@ -244,6 +297,69 @@ mod tests {
                 "{cmd} should be write-class"
             );
         }
+    }
+
+    fn assert_class(expected: CommandClass, commands: &[&str]) {
+        for cmd in commands {
+            assert_eq!(classify_command(cmd), expected, "{cmd:?}");
+        }
+    }
+
+    #[test]
+    fn attached_shell_operators_are_not_safe() {
+        assert_class(
+            CommandClass::Write,
+            &[
+                "cat ok; touch x",
+                "echo hi>out",
+                "echo hi>>out",
+                "cat<in",
+                "ls&",
+                "ls& touch x",
+                "ls&&touch x",
+                "ls||touch x",
+                "cat x|sh",
+                "ls\ntouch x",
+                "(ls)",
+                "echo $(touch x)",
+                "echo \"$(touch x)\"",
+                "echo `touch x`",
+                "echo \"`touch x`\"",
+                "echo $'\\''; touch x",
+                "ls # it's\ntouch x",
+            ],
+        );
+        assert_class(
+            CommandClass::Destructive,
+            &[
+                "cat ok; rm x",
+                "ls&&rm x",
+                "ls& rm x",
+                "echo $(rm x)",
+                "ls # it's\nrm x",
+                "find . -name x|xargs ls; rm x",
+            ],
+        );
+        assert_class(CommandClass::Network, &["ls;curl example.com"]);
+    }
+
+    #[test]
+    fn quoted_or_escaped_operators_stay_safe() {
+        assert_class(
+            CommandClass::SafeRead,
+            &[
+                "grep 'a|b;c&d>e' file",
+                "grep \"a|b;c&d>e\" file",
+                "grep '$(rm x)`' file",
+                "grep a\\|b file",
+                "grep a#b file",
+                "sed -n 's/a;b/c>d/p' file",
+                "sed -n '1,20p' file",
+                "find . -name '*.rs'",
+                "find . \\( -name a -o -name b \\)",
+                "ls\n",
+            ],
+        );
     }
 
     #[test]
