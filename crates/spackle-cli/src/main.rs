@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -18,9 +18,10 @@ use spackle_core::agent::{
     ToolDefinition, ToolRegistry, TurnContext, run_turn,
 };
 use spackle_core::cancel::CancellationToken;
-use spackle_core::config::Loader;
 use spackle_core::config::agent::{ConfirmationMode, ConfirmationPolicy};
+use spackle_core::config::endpoint::{EndpointClass, EndpointInfo};
 use spackle_core::config::generation::ReasoningEffort;
+use spackle_core::config::{LoadedConfig, Loader};
 use spackle_core::event::AgentEvent;
 use spackle_core::message::{ContentBlock, Message};
 use spackle_core::prompt::{SystemPrompt, SystemPromptInput};
@@ -197,6 +198,12 @@ impl ReasoningArg {
     }
 }
 
+fn apply_reasoning(sampling: &mut SamplingParams, reasoning: Option<ReasoningArg>) {
+    if let Some(reasoning) = reasoning {
+        sampling.reasoning_effort = reasoning.to_effort();
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -216,7 +223,7 @@ async fn main() -> Result<()> {
 }
 
 async fn doctor(args: DoctorArgs) -> Result<()> {
-    let loaded = load_config(&args.endpoint)?;
+    let loaded = load_config(&args.endpoint, None)?;
     let client = build_client(&loaded.config)?;
     let report = client
         .probe()
@@ -274,7 +281,7 @@ async fn ask(args: AskArgs) -> Result<()> {
         bail!("`spackle ask` needs a prompt; e.g. `spackle ask \"explain this file\"`");
     }
     let prompt = args.prompt.join(" ");
-    let loaded = load_config(&args.endpoint)?;
+    let loaded = load_config(&args.endpoint, args.workspace.as_deref())?;
     for warning in &loaded.warnings {
         eprintln!("warning: {warning}");
     }
@@ -307,9 +314,7 @@ async fn ask(args: AskArgs) -> Result<()> {
             );
         }
     };
-    if let Some(effort) = args.reasoning.map(ReasoningArg::to_effort) {
-        sampling.reasoning_effort = effort;
-    }
+    apply_reasoning(&mut sampling, args.reasoning);
     if let Some(max_tokens) = args.max_tokens {
         sampling.max_tokens = max_tokens;
     }
@@ -457,9 +462,7 @@ async fn ask(args: AskArgs) -> Result<()> {
     printer.await.expect("printer task must not panic");
 
     // Journal everything the turn appended, then the outcome events.
-    for message in &transcript[baseline..] {
-        journal_blocks(&mut store, &session_id, message, &model);
-    }
+    journal_turn(&mut store, &session_id, &transcript[baseline..], &model);
     let events = match &outcome {
         Ok(outcome) => outcome.events.clone(),
         Err(error) => error.events.clone(),
@@ -505,6 +508,18 @@ fn journal_message(
     record.content = Some(content.to_owned());
     record.model = Some(model.to_owned());
     let _ = store.append(record);
+}
+
+/// The first message of a turn is the prompt, journaled before the turn ran.
+fn journal_turn(
+    store: &mut Option<SessionStore>,
+    session_id: &SessionId,
+    turn: &[Message],
+    model: &str,
+) {
+    for message in turn.iter().skip(1) {
+        journal_blocks(store, session_id, message, model);
+    }
 }
 
 fn journal_blocks(
@@ -572,13 +587,88 @@ fn journal_events(
     }
 }
 
-pub(crate) fn load_config(flags: &EndpointFlags) -> Result<spackle_core::config::LoadedConfig> {
-    let start_dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+pub(crate) fn load_config(flags: &EndpointFlags, workspace: Option<&Path>) -> Result<LoadedConfig> {
+    load_checked(config_loader(flags, workspace))
+}
+
+fn config_loader(flags: &EndpointFlags, workspace: Option<&Path>) -> Loader {
+    let start_dir = match workspace {
+        Some(path) => path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+        None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+    };
     let mut loader = Loader::standard(start_dir);
     loader.cli_overrides = flags.overrides();
     loader
+}
+
+fn load_checked(loader: Loader) -> Result<LoadedConfig> {
+    let loaded = loader
         .load()
-        .map_err(|error| anyhow::anyhow!(error.to_string()))
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+    if loaded.project_dir.is_some() && loaded.project_path.is_file() {
+        check_project_config(&loaded.project_path)?;
+    }
+    Ok(loaded)
+}
+
+/// A project config comes with the repo, so it may tighten but never widen trust.
+fn check_project_config(path: &Path) -> Result<()> {
+    let project: toml::Table = toml::from_str(&std::fs::read_to_string(path)?)?;
+    let mut refused = Vec::new();
+    if let Some(endpoint) = project.get("endpoint") {
+        if let Some(url) = endpoint.get("base_url").and_then(toml::Value::as_str)
+            && !EndpointInfo::parse(url).is_ok_and(|info| info.class == EndpointClass::Loopback)
+        {
+            refused.push("endpoint.base_url");
+        }
+        for key in ["allow_private_lan", "allow_public_endpoint"] {
+            if endpoint.get(key).and_then(toml::Value::as_bool) == Some(true) {
+                refused.push(key);
+            }
+        }
+    }
+    if let Some(table) = project
+        .get("agent")
+        .and_then(|agent| agent.get("confirmations"))
+    {
+        let wanted: ConfirmationPolicy = table.clone().try_into()?;
+        let default = ConfirmationPolicy::default();
+        let rank = |mode| match mode {
+            ConfirmationMode::Deny => 0,
+            ConfirmationMode::Ask => 1,
+            ConfirmationMode::Allow => 2,
+        };
+        for (key, mode, floor) in [
+            ("confirmations.writes", wanted.writes, default.writes),
+            (
+                "confirmations.destructive",
+                wanted.destructive,
+                default.destructive,
+            ),
+            (
+                "confirmations.network_commands",
+                wanted.network_commands,
+                default.network_commands,
+            ),
+            (
+                "confirmations.secret_files",
+                wanted.secret_files,
+                default.secret_files,
+            ),
+        ] {
+            if rank(mode) > rank(floor) {
+                refused.push(key);
+            }
+        }
+    }
+    if !refused.is_empty() {
+        bail!(
+            "{} may not set {}; use the global config or a command line flag",
+            path.display(),
+            refused.join(", ")
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn build_client(config: &spackle_core::config::Config) -> Result<LlamaCppClient> {
@@ -604,4 +694,109 @@ pub(crate) fn detect_toolchain() -> Option<String> {
         .filter(|name| which::which(name).is_ok())
         .collect();
     (!found.is_empty()).then(|| found.join(", "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use spackle_core::config::LoaderPaths;
+
+    #[test]
+    fn resumed_transcript_has_each_message_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = SessionId::from_workspace(dir.path());
+        let mut store = Some(SessionStore::open(dir.path(), id.clone()).unwrap());
+        for (prompt, reply) in [("one", "first"), ("two", "second")] {
+            let prior = store.as_ref().unwrap().load_transcript();
+            let mut transcript = prior.unwrap_or_default().messages;
+            let baseline = transcript.len();
+            journal_message(&mut store, &id, "user", prompt, "m");
+            transcript.push(Message::user(prompt));
+            transcript.push(Message::assistant(reply.to_owned(), None, Vec::new()));
+            journal_turn(&mut store, &id, &transcript[baseline..], "m");
+        }
+        let texts: Vec<String> = store
+            .unwrap()
+            .load_transcript()
+            .unwrap()
+            .messages
+            .iter()
+            .map(Message::text)
+            .collect();
+        assert_eq!(texts, ["one", "first", "two", "second"]);
+    }
+
+    #[test]
+    fn reasoning_none_clears_the_profile_effort() {
+        let profiles = spackle_core::config::generation::default_profiles();
+        let mut sampling = SamplingParams::from(&profiles["balanced"]);
+        apply_reasoning(&mut sampling, None);
+        assert_eq!(sampling.reasoning_effort, Some(ReasoningEffort::Medium));
+        apply_reasoning(&mut sampling, Some(ReasoningArg::None));
+        assert_eq!(sampling.reasoning_effort, None);
+    }
+
+    fn load_project(config: &str, args: &[&str]) -> Result<LoadedConfig> {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(workspace.join(".spackle")).unwrap();
+        std::fs::write(workspace.join(".spackle/config.toml"), config).unwrap();
+        let flags = DoctorArgs::parse_from([&["doctor"], args].concat()).endpoint;
+        let mut loader = config_loader(&flags, Some(&workspace));
+        loader.env.clear();
+        loader.paths = Some(LoaderPaths {
+            config_dir: dir.path().join("config"),
+            state_dir: dir.path().join("state"),
+        });
+        load_checked(loader)
+    }
+
+    #[test]
+    fn workspace_project_config_is_loaded() {
+        let loaded = load_project(
+            "[endpoint]\nmodel = \"from-repo\"\nbase_url = \"http://localhost:9999\"\n\
+             [agent.confirmations]\nwrites = \"deny\"\nsecret_files = \"ask\"\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(loaded.config.endpoint.model, "from-repo");
+        assert_eq!(
+            loaded.config.agent.confirmations.writes,
+            ConfirmationMode::Deny
+        );
+    }
+
+    #[test]
+    fn project_config_cannot_widen_trust() {
+        for (config, key) in [
+            ("[agent.confirmations]\nwrites = \"allow\"", "writes"),
+            (
+                "[agent.confirmations]\ndestructive = \"ask\"",
+                "destructive",
+            ),
+            (
+                "agent = { confirmations = { network_commands = \"allow\" } }",
+                "network_commands",
+            ),
+            (
+                "[agent.confirmations]\nsecret_files = \"allow\"",
+                "secret_files",
+            ),
+            (
+                "[endpoint]\nbase_url = \"https://example.com\"\nallow_public_endpoint = true",
+                "base_url",
+            ),
+            ("[endpoint]\nallow_private_lan = true", "allow_private_lan"),
+            (
+                "[endpoint]\nallow_public_endpoint = true",
+                "allow_public_endpoint",
+            ),
+        ] {
+            let error = load_project(config, &[]).expect_err(config).to_string();
+            assert!(error.contains("may not set"), "{error}");
+            assert!(error.contains(key), "{error}");
+        }
+        let flags = ["--base-url", "http://192.168.1.2:80", "--allow-private-lan"];
+        assert!(load_project("", &flags).is_ok());
+    }
 }
