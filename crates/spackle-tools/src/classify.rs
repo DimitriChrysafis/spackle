@@ -34,15 +34,11 @@ const SAFE_GIT_SUBCOMMANDS: &[&str] = &[
     "log",
     "diff",
     "show",
-    "branch",
     "rev-parse",
     "describe",
     "ls-files",
     "blame",
     "shortlog",
-    "tag",
-    "remote",
-    "stash list",
     "show-ref",
 ];
 
@@ -163,7 +159,13 @@ fn classify_simple(command: &str) -> CommandClass {
         return CommandClass::Network;
     }
     match program {
+        "find" => classify_find(&rest),
+        "sed" if rest.iter().any(|arg| edits_in_place(arg)) => CommandClass::Write,
         "git" => match rest.first().copied() {
+            Some("branch") => classify_git_refs(&rest[1..], BRANCH_LIST_FLAGS),
+            Some("tag") => classify_git_refs(&rest[1..], TAG_LIST_FLAGS),
+            Some("remote") => classify_git_remote(&rest[1..]),
+            Some("stash") if rest.get(1) == Some(&"list") => CommandClass::SafeRead,
             Some(sub) if SAFE_GIT_SUBCOMMANDS.contains(&sub) => CommandClass::SafeRead,
             Some("push") | Some("pull") | Some("fetch") | Some("clone") | Some("ls-remote") => {
                 CommandClass::Network
@@ -181,6 +183,119 @@ fn classify_simple(command: &str) -> CommandClass {
             None => CommandClass::SafeRead,
         },
         _ if SAFE_READ.contains(&program) => CommandClass::SafeRead,
+        _ => CommandClass::Write,
+    }
+}
+
+fn classify_find(args: &[&str]) -> CommandClass {
+    let mut class = CommandClass::SafeRead;
+    for (i, arg) in args.iter().enumerate() {
+        let found = match *arg {
+            "-delete" => CommandClass::Destructive,
+            "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                let program = args.get(i + 1).map_or("", |next| program_name(next));
+                if DESTRUCTIVE.contains(&program) {
+                    CommandClass::Destructive
+                } else if NETWORK.contains(&program) {
+                    CommandClass::Network
+                } else {
+                    CommandClass::Write
+                }
+            }
+            "-fls" | "-fprint" | "-fprint0" | "-fprintf" => CommandClass::Write,
+            _ => CommandClass::SafeRead,
+        };
+        class = class.max(found);
+    }
+    class
+}
+
+/// `-i`/`-I` alone or in a short-flag cluster, or `--in-place`.
+fn edits_in_place(arg: &str) -> bool {
+    if arg.starts_with("--") {
+        return arg.starts_with("--i");
+    }
+    arg.strip_prefix('-').is_some_and(|flags| {
+        flags
+            .chars()
+            .take_while(|c| !matches!(c, 'e' | 'f'))
+            .any(|c| matches!(c, 'i' | 'I'))
+    })
+}
+
+/// Flags that make `git branch`/`git tag` list refs, so names are patterns.
+const REF_FILTERS: &[&str] = &[
+    "-l",
+    "--list",
+    "--contains",
+    "--no-contains",
+    "--merged",
+    "--no-merged",
+    "--points-at",
+];
+
+const REF_FORMAT_FLAGS: &[&str] = &[
+    "-i",
+    "--ignore-case",
+    "--sort",
+    "--format",
+    "--color",
+    "--no-color",
+    "--column",
+    "--no-column",
+];
+
+const BRANCH_LIST_FLAGS: &[&str] = &[
+    "-a",
+    "--all",
+    "-r",
+    "--remotes",
+    "-v",
+    "-vv",
+    "--verbose",
+    "--show-current",
+    "--abbrev",
+    "--no-abbrev",
+];
+
+const TAG_LIST_FLAGS: &[&str] = &["-n"];
+
+fn classify_git_refs(args: &[&str], list_flags: &[&str]) -> CommandClass {
+    fn name(arg: &str) -> &str {
+        arg.split_once('=').map_or(arg, |(name, _)| name)
+    }
+    let listing = args.iter().any(|arg| REF_FILTERS.contains(&name(arg)));
+    let read_only = args.iter().all(|arg| {
+        let name = name(arg);
+        REF_FILTERS.contains(&name)
+            || REF_FORMAT_FLAGS.contains(&name)
+            || list_flags.contains(&name)
+            || listing && !arg.starts_with('-')
+    });
+    if read_only {
+        CommandClass::SafeRead
+    } else if args.iter().any(|arg| {
+        matches!(
+            *arg,
+            "-d" | "-D" | "--delete" | "-f" | "--force" | "-M" | "-C"
+        )
+    }) {
+        CommandClass::Destructive
+    } else {
+        CommandClass::Write
+    }
+}
+
+fn classify_git_remote(args: &[&str]) -> CommandClass {
+    let verbose = args
+        .iter()
+        .take_while(|arg| matches!(**arg, "-v" | "--verbose"))
+        .count();
+    match &args[verbose..] {
+        [] | ["get-url", ..] => CommandClass::SafeRead,
+        ["show", rest @ ..] if rest.is_empty() || rest.contains(&"-n") => CommandClass::SafeRead,
+        ["show" | "update" | "prune", ..] => CommandClass::Network,
+        ["remove" | "rm", ..] => CommandClass::Destructive,
         _ => CommandClass::Write,
     }
 }
@@ -359,6 +474,88 @@ mod tests {
                 "find . \\( -name a -o -name b \\)",
                 "ls\n",
             ],
+        );
+    }
+
+    #[test]
+    fn find_and_sed_mutations_are_not_safe() {
+        assert_class(
+            CommandClass::Destructive,
+            &[
+                "find . -delete",
+                "find . -name x -exec rm {} \\;",
+                "find . -execdir /bin/rm {} +",
+            ],
+        );
+        assert_class(
+            CommandClass::Write,
+            &[
+                "find . -exec touch {} \\;",
+                "find . -ok cat {} \\;",
+                "find . -fprint out",
+                "sed -i s/a/b/ file",
+                "sed -i.bak s/a/b/ file",
+                "sed -ni p file",
+                "sed -I '' s/a/b/ file",
+                "sed --in-place=.bak s/a/b/ file",
+            ],
+        );
+    }
+
+    #[test]
+    fn git_listing_forms_are_safe() {
+        assert_class(
+            CommandClass::SafeRead,
+            &[
+                "git branch",
+                "git branch --show-current",
+                "git branch -a -vv",
+                "git branch --list 'feat/*'",
+                "git branch --contains HEAD",
+                "git branch --sort=-committerdate",
+                "git tag",
+                "git tag -l",
+                "git tag -l 'v*'",
+                "git remote",
+                "git remote -v",
+                "git remote get-url origin",
+                "git stash list",
+            ],
+        );
+    }
+
+    #[test]
+    fn git_ref_mutations_are_not_safe() {
+        assert_class(
+            CommandClass::Write,
+            &[
+                "git branch new",
+                "git branch -m old new",
+                "git branch --set-upstream-to=origin/main",
+                "git branch --unset-upstream",
+                "git tag v1",
+                "git tag -a v1 -m msg",
+                "git remote add origin url",
+                "git remote -v set-url origin url",
+                "git remote rename a b",
+                "git stash",
+                "git stash drop",
+            ],
+        );
+        assert_class(
+            CommandClass::Destructive,
+            &[
+                "git branch -d old",
+                "git branch -D old",
+                "git branch -f main HEAD",
+                "git tag -d v1",
+                "git tag -f v1",
+                "git remote remove origin",
+            ],
+        );
+        assert_class(
+            CommandClass::Network,
+            &["git remote show origin", "git remote update"],
         );
     }
 
