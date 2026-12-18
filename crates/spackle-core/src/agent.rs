@@ -473,51 +473,59 @@ pub async fn run_turn(
     cancel: CancellationToken,
     stream_events: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
 ) -> Result<TurnOutcome, AgentError> {
-    let mut events: Vec<AgentEvent> = Vec::new();
-    let mut detector = RepeatedCallDetector::new(context.config.repeated_call_limit);
-    let mut retries_left = context.config.max_model_retries;
-    let turn_started_at = Instant::now();
-    let deadline = (context.config.max_turn_seconds > 0)
-        .then(|| turn_started_at + Duration::from_secs(context.config.max_turn_seconds));
-
-    events.push(AgentEvent::turn_started(session_id, 1));
+    let mut events = vec![AgentEvent::turn_started(session_id, 1)];
     transcript.push(user_message);
+    let deadline = async {
+        match context.config.max_turn_seconds {
+            0 => std::future::pending().await,
+            seconds => tokio::time::sleep(Duration::from_secs(seconds)).await,
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err("cancelled by user".to_owned()),
+        _ = deadline => Err("turn exceeded its time budget".to_owned()),
+        result = run_steps(context, transcript, &cancel, stream_events, &mut events) => result,
+    };
+    match result {
+        Ok((final_text, steps)) => {
+            events.push(AgentEvent::turn_completed(session_id, steps));
+            Ok(TurnOutcome {
+                final_text,
+                steps,
+                events,
+            })
+        }
+        Err(reason) => {
+            let state = if cancel.is_cancelled() {
+                let steps = events
+                    .iter()
+                    .filter(|e| e.kind == crate::event::EventKind::InferenceFinished)
+                    .count();
+                events.push(AgentEvent::turn_cancelled(session_id, steps as u32));
+                AgentState::Cancelling
+            } else {
+                events.push(AgentEvent::turn_failed(session_id, &reason));
+                AgentState::Error
+            };
+            Err(agent_error(state, reason, events, transcript))
+        }
+    }
+}
 
-    let mut step: u32 = 0;
-    loop {
+async fn run_steps(
+    context: &TurnContext<'_>,
+    transcript: &mut Vec<Message>,
+    cancel: &CancellationToken,
+    stream_events: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
+    events: &mut Vec<AgentEvent>,
+) -> Result<(String, u32), String> {
+    let mut detector = RepeatedCallDetector::new(context.config.repeated_call_limit);
+    for step in 0..context.config.max_steps {
         if cancel.is_cancelled() {
-            events.push(AgentEvent::turn_cancelled(session_id, step));
-            return Err(agent_error(
-                AgentState::Cancelling,
-                "cancelled by user".to_owned(),
-                events,
-                transcript,
-            ));
+            return Err("cancelled by user".to_owned());
         }
-        if let Some(limit) = deadline
-            && Instant::now() >= limit
-        {
-            events.push(AgentEvent::turn_failed(
-                session_id,
-                "turn exceeded its time budget",
-            ));
-            return Err(agent_error(
-                AgentState::Error,
-                "turn exceeded its time budget".to_owned(),
-                events,
-                transcript,
-            ));
-        }
-        if step >= context.config.max_steps {
-            let reason = format!(
-                "stopped after {} steps (max_steps)",
-                context.config.max_steps
-            );
-            events.push(AgentEvent::turn_failed(session_id, &reason));
-            return Err(agent_error(AgentState::Error, reason, events, transcript));
-        }
-
-        // --- Inferring -----------------------------------------------------
+        let mut retries_left = context.config.max_model_retries;
         events.push(AgentEvent::inference_started(step));
         let request = InferenceRequest {
             model: context.model.clone(),
@@ -541,38 +549,20 @@ pub async fn run_turn(
                     let delay =
                         Duration::from_secs(1 << attempt.min(5)).min(Duration::from_secs(30));
                     tracing::warn!(error = %message, retry_in_s = delay.as_secs(), "transient inference error; retrying");
-                    let wake = Instant::now() + delay;
-                    while Instant::now() < wake {
-                        if cancel.is_cancelled() {
-                            events.push(AgentEvent::turn_cancelled(session_id, step));
-                            return Err(agent_error(
-                                AgentState::Cancelling,
-                                "cancelled by user".to_owned(),
-                                events,
-                                transcript,
-                            ));
-                        }
-                        tokio::time::sleep(Duration::from_millis(200)).await;
-                    }
-                    continue;
+                    tokio::time::sleep(delay).await;
                 }
-                Err(error) => {
-                    if cancel.is_cancelled() {
-                        let reason = error.to_string();
-                        events.push(AgentEvent::turn_cancelled(session_id, step));
-                        return Err(agent_error(
-                            AgentState::Cancelling,
-                            reason,
-                            events,
-                            transcript,
-                        ));
-                    }
-                    let reason = error.to_string();
-                    events.push(AgentEvent::turn_failed(session_id, &reason));
-                    return Err(agent_error(AgentState::Error, reason, events, transcript));
-                }
+                Err(error) => return Err(error.to_string()),
             }
         };
+        match &result.finish_reason {
+            FinishReason::Length => return Err("model reached the token limit".to_owned()),
+            FinishReason::ContentFilter => return Err("model response filtered".to_owned()),
+            FinishReason::Error(reason) => return Err(reason.clone()),
+            FinishReason::ToolCalls if result.tool_calls.is_empty() => {
+                return Err("model stopped for tools without returning a call".to_owned());
+            }
+            _ => {}
+        }
         let tool_calls = result.tool_calls.clone();
         let assistant = Message::assistant(
             result.content.clone(),
@@ -598,42 +588,17 @@ pub async fn run_turn(
         }
 
         if tool_calls.is_empty() {
-            events.push(AgentEvent::turn_completed(session_id, step + 1));
-            return Ok(TurnOutcome {
-                final_text: result.content,
-                steps: step + 1,
-                events,
-            });
+            return Ok((result.content, step + 1));
         }
-
-        // --- ExecutingTools -------------------------------------------------
-        let started = Instant::now();
-        let per_call = match execute_tool_calls(
+        let per_call = execute_tool_calls(
             context,
             &tool_calls,
             &mut detector,
-            &mut events,
-            &cancel,
-            started,
+            events,
+            cancel,
+            Instant::now(),
         )
-        .await
-        {
-            Ok(per_call) => per_call,
-            Err(reason) => {
-                let state = if cancel.is_cancelled() {
-                    AgentState::Cancelling
-                } else {
-                    AgentState::Error
-                };
-                let event = if cancel.is_cancelled() {
-                    AgentEvent::turn_cancelled(session_id, step)
-                } else {
-                    AgentEvent::turn_failed(session_id, &reason)
-                };
-                events.push(event);
-                return Err(agent_error(state, reason, events, transcript));
-            }
-        };
+        .await?;
         for (call, (text, is_error)) in tool_calls.iter().zip(per_call) {
             let bounded = bounded_output(text, context.config.max_tool_output_bytes);
             transcript.push(Message::tool_result(
@@ -643,8 +608,11 @@ pub async fn run_turn(
                 is_error,
             ));
         }
-        step += 1;
     }
+    Err(format!(
+        "stopped after {} steps (max_steps)",
+        context.config.max_steps
+    ))
 }
 
 /// Execute a batch of tool calls in the order the model emitted them:
@@ -1677,6 +1645,69 @@ mod tests {
             .filter_map(|event| event.payload["is_error"].as_bool())
             .collect();
         assert_eq!(errors, [true, false]);
+    }
+
+    #[tokio::test]
+    async fn deadline_interrupts_a_stalled_transport() {
+        struct Stalled;
+
+        #[async_trait]
+        impl InferenceTransport for Stalled {
+            async fn infer(
+                &self,
+                _: InferenceRequest,
+                _: CancellationToken,
+                _: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
+            ) -> Result<InferenceResult, TransportError> {
+                std::future::pending().await
+            }
+        }
+        let registry = ToolRegistry::new();
+        let config = LoopConfig {
+            max_turn_seconds: 1,
+            ..Default::default()
+        };
+        let ctx = context(&Stalled, &registry, &DenyAllGate, config);
+        let mut history = Vec::new();
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            run_turn(
+                &ctx,
+                "test",
+                &mut history,
+                Message::user("read"),
+                CancellationToken::new(),
+                sink().0,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(result.reason.contains("time budget"));
+        assert_eq!(result.events.last().unwrap().kind, EventKind::TurnFailed);
+    }
+
+    #[tokio::test]
+    async fn incomplete_responses_never_run_tools() {
+        let mut result = result_tools(vec![call("echo", serde_json::json!({}))]);
+        result.finish_reason = FinishReason::Length;
+        let transport = Scripted::new(vec![result]);
+        let registry = ToolRegistry::new();
+        let ctx = context(&transport, &registry, &DenyAllGate, LoopConfig::default());
+        let mut history = Vec::new();
+        let error = run_turn(
+            &ctx,
+            "test",
+            &mut history,
+            Message::user("read"),
+            CancellationToken::new(),
+            sink().0,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.reason.contains("token limit"));
+        assert_eq!(history.len(), 1);
+        assert_eq!(transport.requests().len(), 1);
     }
 
     #[tokio::test]

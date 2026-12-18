@@ -15,6 +15,16 @@ spackle ask --model my-model --resume "Add a regression test for that input"
 
 Replace `my-model` with the model ID served by your endpoint. Run Spackle inside your project or set `--workspace`. For a generic Chat Completions server, use `--api openai --base-url http://127.0.0.1:1234`. Spackle appends `/v1/chat/completions` to the base URL.
 
+## Sub-agents
+
+```sh
+spackle ask --read-only --subagents 2 "Have one agent trace the save button and another check the API handler. Where can an update get lost?"
+```
+
+With `--subagents N`, the model can delegate up to N tasks per turn (1 to 4). Independent requests in one batch run concurrently. Each worker sees its assignment and project instructions in a fresh conversation. It can list files, search, and read ordinary files. Only its report goes back to the parent. The worker cannot run commands, edit files, approve restricted reads, or spawn more workers. Each worker gets up to eight steps and five minutes, subject to the parent's limits.
+
+Workers use the same endpoint and model unless you set `--subagent-model`. Delegation is off by default. `--read-only` also restricts the parent to file inspection. `--no-tools` disables all tools.
+
 ## Workspace
 
 Put model settings in [`.spackle/config.toml`](config/example.toml) and project instructions in `.spackle/instructions.md`. Use `--profile fast`, `balanced`, or `deep` to switch generation settings. Private LAN connections require `--allow-private-lan`. Public connections require HTTPS and `--allow-public-endpoint`. Use `--api-key-env` with the name of an environment variable for authentication.

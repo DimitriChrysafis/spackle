@@ -315,7 +315,8 @@ pub fn looks_secret(path: &Path) -> bool {
     let name = components.last().map(String::as_str).unwrap_or("");
     if components
         .iter()
-        .any(|c| matches!(c.as_str(), ".ssh" | ".aws" | ".gnupg" | ".config/gh"))
+        .any(|c| matches!(c.as_str(), ".ssh" | ".aws" | ".gnupg"))
+        || components.windows(2).any(|pair| pair == [".config", "gh"])
     {
         return true;
     }

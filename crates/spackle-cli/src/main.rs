@@ -22,7 +22,7 @@ use spackle_core::session::{
     SessionId, SessionPaths, SessionRecord, SessionRecordKind, SessionStore,
 };
 use spackle_llamacpp::{LlamaCppClient, LlamaTransport};
-use spackle_tools::{WorkspaceRoot, standard_registry, standard_schemas};
+use spackle_tools::{WorkspaceRoot, read_only_tools, standard_registry, standard_schemas};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -36,6 +36,7 @@ struct Cli {
     command: Command,
 }
 
+mod delegate;
 mod eval;
 
 #[derive(Debug, Subcommand)]
@@ -154,8 +155,17 @@ struct AskArgs {
     #[arg(long)]
     max_tokens: Option<u32>,
     /// Agent steps (inference calls) before the turn is stopped.
-    #[arg(long)]
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=256))]
     max_steps: Option<u32>,
+    /// Restrict tools to reading, listing and searching files.
+    #[arg(long, conflicts_with_all = ["yes", "no_tools"])]
+    read_only: bool,
+    /// Allow up to N read-only sub-agents per turn (1 to 4).
+    #[arg(long, conflicts_with = "no_tools", value_parser = clap::value_parser!(u8).range(1..=4))]
+    subagents: Option<u8>,
+    /// Model for delegated tasks on the same endpoint.
+    #[arg(long, requires = "subagents")]
+    subagent_model: Option<String>,
     /// Approve every tool action without prompting (use with care).
     #[arg(long)]
     yes: bool,
@@ -321,21 +331,24 @@ async fn ask(args: AskArgs) -> Result<()> {
     let root = WorkspaceRoot::new(&workspace)
         .with_context(|| format!("workspace {} is not usable", workspace.display()))?;
 
-    let (registry, tools_schema) = if args.no_tools {
+    let (mut registry, mut tools_schema) = if args.no_tools {
         (ToolRegistry::new(), Vec::<ToolDefinition>::new())
+    } else if args.read_only {
+        read_only_tools(&root)
     } else {
         (standard_registry(root.clone()), standard_schemas())
     };
 
     // System prompt: assembled prompt + optional extra instructions.
-    let assembled = SystemPrompt::assemble(&SystemPromptInput {
+    let input = SystemPromptInput {
         project_instructions: loaded.instructions.clone(),
         workspace: Some(root.as_path().to_string_lossy().into_owned()),
         model: Some(model.clone()),
         platform: Some(std::env::consts::OS.to_owned()),
         profile: Some(profile_name.clone()),
         toolchain: detect_toolchain(),
-    });
+    };
+    let assembled = SystemPrompt::assemble(&input);
     let mut system = args.system.clone().unwrap_or_default();
     if system.is_empty() {
         system = assembled.as_str().to_owned();
@@ -343,10 +356,38 @@ async fn ask(args: AskArgs) -> Result<()> {
         system = format!("{system}\n\n{}", assembled.as_str());
     }
 
-    let interactive = stderr_is_terminal();
+    let mut config: spackle_core::agent::LoopConfig = (&loaded.config.agent).into();
+    if let Some(max_steps) = args.max_steps {
+        config.max_steps = max_steps;
+    }
+    if let Some(limit) = args.subagents {
+        let child_model = args.subagent_model.as_ref().unwrap_or(&model).clone();
+        let child_prompt = SystemPrompt::assemble(&SystemPromptInput {
+            model: Some(child_model.clone()),
+            ..input
+        });
+        registry.register(Box::new(delegate::Delegate {
+            root: root.clone(),
+            transport: LlamaTransport::new(transport.client().clone(), child_model),
+            system: format!(
+                "{}\n{}",
+                args.system.as_deref().unwrap_or_default(),
+                child_prompt.as_str()
+            ),
+            sampling: sampling.clone(),
+            config,
+            remaining: limit.into(),
+        }));
+        tools_schema.push(delegate::Delegate::schema(limit));
+        system.push_str("\nUse delegate for independent exploration or review. Verify reports before acting. Read files yourself before editing them.");
+    }
+    if args.read_only {
+        system.push_str("\nThis turn is read-only. Inspect the repository and report findings without edits or commands.");
+    }
+    let interactive = stderr_is_terminal() && std::io::IsTerminal::is_terminal(&std::io::stdin());
     let gate: Box<dyn ApprovalGate> = if args.yes {
         Box::new(AllowAllGate)
-    } else if interactive {
+    } else if interactive && !args.read_only {
         Box::new(PolicyGate {
             policy: loaded.config.agent.confirmations,
             interactive: true,
@@ -363,13 +404,7 @@ async fn ask(args: AskArgs) -> Result<()> {
         system_prompt: system,
         tools_schema,
         sampling,
-        config: {
-            let mut config: spackle_core::agent::LoopConfig = (&loaded.config.agent).into();
-            if let Some(max_steps) = args.max_steps {
-                config.max_steps = max_steps;
-            }
-            config
-        },
+        config,
     };
 
     // Session journal under the state directory.

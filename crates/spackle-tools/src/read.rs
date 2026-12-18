@@ -6,7 +6,6 @@ use spackle_core::agent::{ToolDefinition, ToolError, ToolExecutor, ToolOutput};
 use spackle_core::cancel::CancellationToken;
 use spackle_core::message::ToolCall;
 
-use crate::classify::looks_secret;
 use crate::{ToolArgError, WorkspaceRoot, arg_u64, required_str, truncate};
 
 /// Bytes returned to the model before any slicing; larger files are still
@@ -63,7 +62,7 @@ impl ToolExecutor for ReadFile {
 
     fn requires_approval(&self, call: &ToolCall) -> bool {
         let path = crate::arg_str(&call.arguments, "path").unwrap_or("");
-        looks_secret(std::path::Path::new(path))
+        self.root.is_secret(path)
     }
 
     fn describe(&self, call: &ToolCall) -> String {
@@ -93,6 +92,9 @@ impl ToolExecutor for ReadFile {
                 "{path} is a directory; use list_files instead"
             )));
         }
+        if !resolved.is_file() {
+            return Err(ToolError::Failed(format!("{path} is not a regular file")));
+        }
         use tokio::io::AsyncReadExt;
         let file_size = std::fs::metadata(&resolved).map(|meta| meta.len()).ok();
         let file = tokio::fs::File::open(&resolved)
@@ -120,7 +122,7 @@ impl ToolExecutor for ReadFile {
         let limit = arg_u64(&call.arguments, "limit")
             .map(|v| v as usize)
             .unwrap_or(usize::MAX);
-        if offset > total_lines && total_lines > 0 {
+        if offset > total_lines.max(1) {
             return Err(ToolError::Failed(format!(
                 "offset {offset} is past the end of {path} ({total_lines} lines)"
             )));

@@ -616,3 +616,44 @@ async fn approval_needed_only_for_mutating_commands() {
     assert!(tool.describe(&wipe).starts_with("command-destructive:"));
     assert!(tool.describe(&build).starts_with("command:"));
 }
+
+#[tokio::test]
+async fn read_only_tools_exclude_commands_and_protect_secret_aliases() {
+    let (_temp, root) = workspace();
+    std::fs::write(root.as_path().join(".env"), "PRIVATE_VALUE").unwrap();
+    std::os::unix::fs::symlink(".env", root.as_path().join("alias")).unwrap();
+    let (tools, schemas) = spackle_tools::read_only_tools(&root);
+    assert_eq!(tools.names(), ["grep", "list_files", "read_file"]);
+    assert_eq!(
+        tools.names(),
+        schemas.into_iter().map(|s| s.name).collect::<Vec<_>>()
+    );
+    let reader = tools.get("read_file").unwrap();
+    for path in [".env", "alias", ".config/gh/hosts.yml"] {
+        assert!(reader.requires_approval(&call("read_file", json!({"path": path}))));
+    }
+    let grep = tools.get("grep").unwrap();
+    let result = grep
+        .execute(
+            &call("grep", json!({"path":"alias","pattern":"PRIVATE"})),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(!result.text.contains("PRIVATE_VALUE"));
+}
+
+#[tokio::test]
+async fn paging_past_an_empty_file_returns_an_error() {
+    let (_temp, root) = workspace();
+    std::fs::write(root.as_path().join("empty"), "").unwrap();
+    let read = ReadFile::new(root, Default::default());
+    assert!(
+        run(
+            &read,
+            &call("read_file", json!({"path":"empty","offset":2}))
+        )
+        .await
+        .is_err()
+    );
+}

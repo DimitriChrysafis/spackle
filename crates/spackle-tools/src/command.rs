@@ -2,8 +2,6 @@
 //! directory. Output is capped, the process is bounded by a timeout, and
 //! cancellation kills the process group.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -146,28 +144,6 @@ impl ToolExecutor for RunCommand {
             .map_err(|err| ToolError::Failed(format!("cannot spawn `sh -c`: {err}")))?;
         let mut group = ProcessGroup(child.id());
 
-        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-        let finished = Arc::new(AtomicBool::new(false));
-        {
-            let token = cancel.clone();
-            let finished = finished.clone();
-            tokio::task::spawn_blocking(move || {
-                while !finished.load(Ordering::Acquire) {
-                    if token.wait_timeout(Duration::from_millis(25)) {
-                        let _ = cancel_tx.send(());
-                        return;
-                    }
-                }
-            });
-        }
-        struct MarkFinished(Arc<AtomicBool>);
-        impl Drop for MarkFinished {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        let _finished_guard = MarkFinished(finished);
-
         let output = tokio::select! {
             result = child.wait_with_output() => {
                 result.map_err(|err| ToolError::Failed(format!("wait failed: {err}")))?
@@ -180,7 +156,7 @@ impl ToolExecutor for RunCommand {
                     is_error: true,
                 });
             }
-            _ = &mut cancel_rx => return Err(ToolError::Cancelled),
+            _ = cancel.cancelled() => return Err(ToolError::Cancelled),
         };
         group.0 = None;
         let status = output.status;

@@ -1,10 +1,3 @@
-//! Cancellation token: one shared, cheaply-clonable cancel signal.
-//!
-//! The loop, transport, and subprocess supervision all hold clones of the
-//! same token. Cancelling it must let every waiter wake and drop work. This
-//! type is std-only (no tokio) so it can be used from synchronous code and
-//! held across awaits.
-
 use std::sync::{
     Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
@@ -22,6 +15,7 @@ struct Inner {
     flag: AtomicBool,
     mutex: Mutex<()>,
     condvar: Condvar,
+    notify: tokio::sync::Notify,
 }
 
 impl Default for CancellationToken {
@@ -39,6 +33,7 @@ impl CancellationToken {
                 flag: AtomicBool::new(false),
                 mutex: Mutex::new(()),
                 condvar: Condvar::new(),
+                notify: tokio::sync::Notify::new(),
             }),
         }
     }
@@ -51,8 +46,17 @@ impl CancellationToken {
 
     /// Request cancellation, waking all waiters.
     pub fn cancel(&self) {
+        let _guard = self.inner.mutex.lock().expect("cancel lock poisoned");
         self.inner.flag.store(true, Ordering::Release);
         self.inner.condvar.notify_all();
+        self.inner.notify.notify_waiters();
+    }
+
+    pub async fn cancelled(&self) {
+        let notified = self.inner.notify.notified();
+        if !self.is_cancelled() {
+            notified.await;
+        }
     }
 
     /// Wait up to `timeout` for cancellation. Returns true if cancelled.

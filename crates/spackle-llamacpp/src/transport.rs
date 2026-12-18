@@ -10,8 +10,6 @@
 //! - honour the shared `CancellationToken` promptly, dropping the stream;
 //! - classify failures (transient / fatal / capability) for the loop.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -215,63 +213,44 @@ impl InferenceTransport for LlamaTransport {
         let mut assembler = StepAssembler::new(seed);
         // Non-reasoning models on generic OpenAI endpoints reject
         // `reasoning_effort` outright; degrade once instead of failing.
-        let mut stream = match self.client.stream_chat(body.clone()).await {
-            Ok(stream) => stream,
-            Err(err) => {
-                let transport: TransportError = err.into();
-                match transport {
-                    TransportError::Capability { ref feature, .. }
-                        if feature.contains("reasoning_effort")
-                            && body.get("reasoning_effort").is_some() =>
-                    {
-                        body.as_object_mut().map(|m| m.remove("reasoning_effort"));
-                        self.client.stream_chat(body).await?
+        let connect = async {
+            match self.client.stream_chat(body.clone()).await {
+                Ok(stream) => Ok(stream),
+                Err(err) => {
+                    let transport: TransportError = err.into();
+                    match transport {
+                        TransportError::Capability { ref feature, .. }
+                            if feature.contains("reasoning_effort")
+                                && body.get("reasoning_effort").is_some() =>
+                        {
+                            body.as_object_mut().map(|m| m.remove("reasoning_effort"));
+                            self.client
+                                .stream_chat(body)
+                                .await
+                                .map_err(TransportError::from)
+                        }
+                        other => Err(other),
                     }
-                    other => return Err(other),
                 }
             }
+        };
+        let mut stream = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(ClientError::Cancelled.into()),
+            result = connect => result?,
         };
         let mut parser = SseParser::new();
-
-        // Bridge the std condvar cancellation token into the async select.
-        // The wait must live on the blocking pool (a regular task would
-        // park a current-thread executor) and must exit when the stream
-        // ends even without a cancel: a parked condvar waiter would
-        // otherwise stall runtime shutdown, which waits on the pool.
-        let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
-        let finished = Arc::new(AtomicBool::new(false));
-        let cancel_handle = {
-            let token = cancel.clone();
-            let finished = finished.clone();
-            tokio::task::spawn_blocking(move || {
-                while !finished.load(Ordering::Acquire) {
-                    if token.wait_timeout(Duration::from_millis(25)) {
-                        let _ = cancel_tx.send(());
-                        return;
-                    }
-                }
-            })
-        };
-        struct MarkFinished(Arc<AtomicBool>);
-        impl Drop for MarkFinished {
-            fn drop(&mut self) {
-                self.0.store(true, Ordering::Release);
-            }
-        }
-        let _finished_guard = MarkFinished(finished);
 
         let mut done = false;
         'stream: loop {
             tokio::select! {
                 biased;
-                _ = &mut cancel_rx => {
-                    cancel_handle.abort();
+                _ = cancel.cancelled() => {
                     return Err(ClientError::Cancelled.into());
                 }
                 next = stream.next() => match next {
                     Some(Ok(bytes)) => {
                         if cancel.is_cancelled() {
-                            cancel_handle.abort();
                             return Err(ClientError::Cancelled.into());
                         }
                         for payload in parser.feed(&bytes).map_err(ClientError::Sse)? {
@@ -282,7 +261,6 @@ impl InferenceTransport for LlamaTransport {
                             let chunk = match serde_json::from_str::<Chunk>(&payload) {
                                 Ok(chunk) => chunk,
                                 Err(err) => {
-                                    cancel_handle.abort();
                                     return Err(ClientError::Malformed(format!(
                                         "unparseable SSE payload `{payload}`: {err}"
                                     ))
@@ -290,7 +268,6 @@ impl InferenceTransport for LlamaTransport {
                                 }
                             };
                             if let Some(stream_error) = &chunk.error {
-                                cancel_handle.abort();
                                 return Err(TransportError::Fatal(
                                     stream_error
                                         .message
@@ -302,7 +279,6 @@ impl InferenceTransport for LlamaTransport {
                         }
                     }
                     Some(Err(err)) => {
-                        cancel_handle.abort();
                         return Err(err.into());
                     }
                     None => break,
@@ -322,7 +298,6 @@ impl InferenceTransport for LlamaTransport {
                                 .message
                                 .clone()
                                 .unwrap_or_else(|| "stream error from server".to_owned());
-                            cancel_handle.abort();
                             return Err(TransportError::Fatal(message));
                         }
                         assembler.apply_chunk(&chunk, &events);
@@ -331,7 +306,6 @@ impl InferenceTransport for LlamaTransport {
                         // An unterminated trailing payload means the connection
                         // was cut mid-chunk — retryable, unlike a complete SSE
                         // event with bad JSON (a real protocol violation).
-                        cancel_handle.abort();
                         return Err(TransportError::Transient(format!(
                             "stream ended mid-payload: {err}"
                         )));
@@ -341,13 +315,11 @@ impl InferenceTransport for LlamaTransport {
         }
 
         if !done && assembler.finish_reason.is_none() {
-            cancel_handle.abort();
             return Err(TransportError::Transient(
                 "stream ended before the response finished".to_owned(),
             ));
         }
 
-        cancel_handle.abort();
         Ok(assembler.into_result())
     }
 }

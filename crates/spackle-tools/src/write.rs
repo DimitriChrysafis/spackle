@@ -8,7 +8,6 @@ use spackle_core::agent::{ToolDefinition, ToolError, ToolExecutor, ToolOutput};
 use spackle_core::cancel::CancellationToken;
 use spackle_core::message::ToolCall;
 
-use crate::classify::looks_secret;
 use crate::{ToolArgError, WorkspaceRoot, required_str};
 
 /// Refuse to write files larger than this; a coding agent should never
@@ -95,7 +94,7 @@ impl ToolExecutor for WriteFile {
         let bytes = crate::arg_str(&call.arguments, "content")
             .map(str::len)
             .unwrap_or(0);
-        if looks_secret(std::path::Path::new(path)) {
+        if self.root.is_secret(path) {
             format!("secret:write {path} ({bytes} bytes)")
         } else {
             format!("write:{path} ({bytes} bytes)")

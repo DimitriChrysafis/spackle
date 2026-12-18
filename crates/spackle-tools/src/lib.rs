@@ -108,6 +108,13 @@ impl WorkspaceRoot {
         Ok(resolved)
     }
 
+    fn is_secret(&self, path: &str) -> bool {
+        looks_secret(Path::new(path))
+            || self.resolve_existing(path).is_ok_and(|resolved| {
+                looks_secret(resolved.strip_prefix(&self.canonical).unwrap_or(&resolved))
+            })
+    }
+
     /// Path relative to the root for display in output and prompts.
     #[must_use]
     pub fn display(&self, path: &Path) -> String {
@@ -158,27 +165,37 @@ pub fn standard_registry(root: WorkspaceRoot) -> ToolRegistry {
 pub fn standard_registry_with(root: WorkspaceRoot, options: RegistryOptions) -> ToolRegistry {
     let reads: ReadTracker = Default::default();
     let guard = options.read_guard.then(|| reads.clone());
-    let mut registry = ToolRegistry::new();
-    registry.register(Box::new(ReadFile::new(root.clone(), reads)));
-    registry.register(Box::new(ListFiles::new(root.clone())));
-    registry.register(Box::new(Grep::new(root.clone())));
+    let mut registry = readers(&root, reads);
     registry.register(Box::new(WriteFile::new(root.clone(), guard.clone())));
     registry.register(Box::new(EditFile::new(root.clone(), guard)));
     registry.register(Box::new(RunCommand::new(root)));
     registry
 }
 
-/// Schemas for every standard tool, sorted by name (stable ordering).
+fn readers(root: &WorkspaceRoot, reads: ReadTracker) -> ToolRegistry {
+    let mut registry = ToolRegistry::new();
+    registry.register(Box::new(ReadFile::new(root.clone(), reads)));
+    registry.register(Box::new(ListFiles::new(root.clone())));
+    registry.register(Box::new(Grep::new(root.clone())));
+    registry
+}
+
+pub fn read_only_tools(root: &WorkspaceRoot) -> (ToolRegistry, Vec<ToolDefinition>) {
+    (readers(root, ReadTracker::default()), read_schemas())
+}
+
+fn read_schemas() -> Vec<ToolDefinition> {
+    vec![Grep::schema(), ListFiles::schema(), ReadFile::schema()]
+}
+
 #[must_use]
 pub fn standard_schemas() -> Vec<ToolDefinition> {
-    let mut out = vec![
-        ReadFile::schema(),
-        ListFiles::schema(),
-        Grep::schema(),
+    let mut out = read_schemas();
+    out.extend([
         WriteFile::schema(),
         EditFile::schema(),
         RunCommand::schema(),
-    ];
+    ]);
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }

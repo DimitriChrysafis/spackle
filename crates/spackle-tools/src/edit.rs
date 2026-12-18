@@ -8,7 +8,6 @@ use spackle_core::agent::{ToolDefinition, ToolError, ToolExecutor, ToolOutput};
 use spackle_core::cancel::CancellationToken;
 use spackle_core::message::ToolCall;
 
-use crate::classify::looks_secret;
 use crate::write::WriteFile;
 use crate::{ToolArgError, WorkspaceRoot, required_str, truncate};
 
@@ -72,7 +71,7 @@ impl ToolExecutor for EditFile {
 
     fn describe(&self, call: &ToolCall) -> String {
         let path = crate::arg_str(&call.arguments, "path").unwrap_or("?");
-        if looks_secret(std::path::Path::new(path)) {
+        if self.root.is_secret(path) {
             format!("secret:edit {path}")
         } else {
             format!("write:edit {path}")
