@@ -322,3 +322,51 @@ async fn chat_refreshes_the_delegation_budget_each_turn() {
     .await;
     assert_eq!(output, "ok\nok\n");
 }
+
+#[tokio::test]
+async fn model_discovery_selects_only_an_unambiguous_id() {
+    use axum::routing::get;
+    let workspace = tempfile::tempdir().unwrap();
+    for ids in [vec![], vec!["org/project"], vec!["one", "two"]] {
+        let data: Vec<_> = ids.iter().map(|id| json!({"id":id})).collect();
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(move || async move { Json(json!({"data":data})) }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|Json(body): Json<Value>| async move {
+                    assert_eq!(body["model"], "org/project");
+                    Json(
+                        json!({"choices":[{"message":{"content":"found"},"finish_reason":"stop"}]}),
+                    )
+                }),
+            );
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", socket.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+        let output = Command::new(env!("CARGO_BIN_EXE_spackle"))
+            .current_dir(workspace.path())
+            .env_clear()
+            .env("HOME", workspace.path())
+            .args([
+                "ask",
+                "--base-url",
+                &url,
+                "--no-journal",
+                "--no-tools",
+                "hello",
+            ])
+            .output()
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(output.status.success(), ids.len() == 1);
+        if ids.len() == 1 {
+            assert_eq!(output.stdout, b"found\n");
+        } else {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("--model"));
+        }
+    }
+}

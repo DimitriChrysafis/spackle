@@ -23,7 +23,7 @@ use spackle_llamacpp::LlamaTransport;
 use spackle_tools::{RegistryOptions, WorkspaceRoot, standard_registry_with, standard_schemas};
 
 use crate::{
-    EndpointFlags, ReasoningArg, apply_reasoning, build_client, detect_toolchain, load_config,
+    EndpointFlags, ReasoningArg, apply_reasoning, build_transport, detect_toolchain, load_config,
 };
 
 /// Default per-task turn budget when `task.toml` does not set one.
@@ -220,12 +220,8 @@ pub async fn run(args: EvalArgs) -> Result<()> {
     }
 
     let loaded = load_config(&args.endpoint, None)?;
-    let model = args
-        .model
-        .clone()
-        .unwrap_or_else(|| loaded.config.endpoint.model.clone());
-    let client = build_client(&loaded.config)?;
-    let transport = LlamaTransport::new(client, model.clone());
+    let transport = build_transport(&loaded.config, args.model.as_deref()).await?;
+    let model = transport.model().to_owned();
 
     let profile_name = args
         .profile
@@ -367,6 +363,7 @@ pub async fn run(args: EvalArgs) -> Result<()> {
 
     print_table(&report);
     let out = args.out.clone().unwrap_or_else(|| {
+        let model = model.replace(['/', '\\'], "_");
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())

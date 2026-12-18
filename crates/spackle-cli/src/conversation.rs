@@ -17,7 +17,7 @@ use spackle_llamacpp::LlamaTransport;
 use spackle_tools::{WorkspaceRoot, read_only_tools, standard_registry, standard_schemas};
 
 use super::{
-    RunArgs, apply_reasoning, approval::PolicyGate, build_client, delegate, detect_toolchain,
+    RunArgs, apply_reasoning, approval::PolicyGate, build_transport, delegate, detect_toolchain,
     load_config,
 };
 
@@ -36,13 +36,9 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(args: &RunArgs, loaded: LoadedConfig, interactive: bool) -> Result<Self> {
-        let model = args
-            .model
-            .clone()
-            .unwrap_or_else(|| loaded.config.endpoint.model.clone());
-        let client = build_client(&loaded.config)?;
-        let transport = LlamaTransport::new(client, model.clone());
+    async fn new(args: &RunArgs, loaded: LoadedConfig, interactive: bool) -> Result<Self> {
+        let transport = build_transport(&loaded.config, args.model.as_deref()).await?;
+        let model = transport.model().to_owned();
 
         let profile_name = args
             .profile
@@ -192,7 +188,7 @@ pub async fn run(args: RunArgs, mode: Mode) -> Result<()> {
 
     let paths = SessionPaths::from_state_dir(&loaded.state_dir);
     let interactive = std::io::stderr().is_terminal() && std::io::stdin().is_terminal();
-    let harness = Harness::new(&args, loaded, interactive)?;
+    let harness = Harness::new(&args, loaded, interactive).await?;
     let model = harness.transport.model();
     let session_id = SessionId::from_workspace(harness.root.as_path());
     let mut store = (!args.no_journal)

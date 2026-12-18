@@ -646,3 +646,110 @@ async fn probe_rejects_error_envelopes_returned_with_success_status() {
     assert!(!result.health.supported);
     assert!(!result.slots.supported);
 }
+
+#[tokio::test]
+async fn versioned_base_keeps_proxy_prefix_for_models_and_chat() {
+    use axum::{
+        Json, Router,
+        routing::{get, post},
+    };
+    use serde_json::json;
+
+    let app = Router::new()
+        .route("/proxy/v1/models", get(|| async { Json(json!({"data":[{"id":"local"}]})) }))
+        .route("/proxy/v1/chat/completions", post(|| async {
+            Json(json!({"choices":[{"message":{"role":"assistant","content":"received"},"finish_reason":"stop"}]}))
+        }));
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/proxy", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    for suffix in ["", "/", "/v1", "/v1/"] {
+        let base = format!("{url}{suffix}");
+        let client = LlamaCppClient::new(&base).unwrap();
+        assert_eq!(client.list_models().await.unwrap()[0].id, "local");
+        let probe = client.probe().await.unwrap();
+        assert!(probe.models.supported);
+        assert!(!probe.health.supported);
+        let (result, events) = run_infer(&base, base_request(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(result.content, "received");
+        assert!(matches!(events.first(),Some(StreamEvent::TextDelta{text}) if text=="received"));
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn rejected_options_are_retried_without_losing_the_token_limit() {
+    use axum::{Json, Router, http::StatusCode, routing::post};
+    use serde_json::{Value, json};
+    use spackle_core::config::endpoint::EndpointConfig;
+    use spackle_core::config::generation::ReasoningEffort;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let requests = Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let step = counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                assert_eq!(body["stream"], true);
+                for (i, key) in [
+                    "reasoning_effort",
+                    "stream_options",
+                    "max_completion_tokens",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    assert_eq!(body.get(key).is_some(), step <= i);
+                    if step == i {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(
+                                json!({"error":{"message":format!("unsupported parameter {key}")}}),
+                            ),
+                        );
+                    }
+                }
+                assert_eq!(body["max_tokens"], 317);
+                (
+                    StatusCode::OK,
+                    Json(json!({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}]})),
+                )
+            }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = LlamaCppClient::from_endpoint_config(&EndpointConfig {
+        api: EndpointApi::Openai,
+        base_url: format!("http://{}", socket.local_addr().unwrap()),
+        ..Default::default()
+    })
+    .unwrap();
+    let server = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let mut request = base_request();
+    request.sampling.max_tokens = 317;
+    request.sampling.reasoning_effort = Some(ReasoningEffort::Medium);
+    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let result = LlamaTransport::new(client, request.model.clone())
+        .infer(request, CancellationToken::new(), tx)
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(result.content, "ok");
+    assert_eq!(requests.load(Ordering::SeqCst), 4);
+}
+
+#[tokio::test]
+async fn http_success_with_json_error_shows_the_server_message() {
+    let url = serve_status(200, r#"{"error":"Unexpected endpoint or method"}"#).await;
+    let err = run_infer(&url, base_request(), CancellationToken::new())
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("Unexpected endpoint or method"),
+        "{err}"
+    );
+}

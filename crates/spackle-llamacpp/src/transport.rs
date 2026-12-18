@@ -211,26 +211,27 @@ impl InferenceTransport for LlamaTransport {
         );
         let seed = format!("{}-{}", std::process::id(), crate::next_request_counter());
         let mut assembler = StepAssembler::new(seed);
-        // Non-reasoning models on generic OpenAI endpoints reject
-        // `reasoning_effort` outright; degrade once instead of failing.
         let connect = async {
-            match self.client.stream_chat(body.clone()).await {
-                Ok(stream) => Ok(stream),
-                Err(err) => {
-                    let transport: TransportError = err.into();
-                    match transport {
-                        TransportError::Capability { ref feature, .. }
-                            if feature.contains("reasoning_effort")
-                                && body.get("reasoning_effort").is_some() =>
-                        {
-                            body.as_object_mut().map(|m| m.remove("reasoning_effort"));
-                            self.client
-                                .stream_chat(body)
-                                .await
-                                .map_err(TransportError::from)
-                        }
-                        other => Err(other),
+            loop {
+                let error = match self.client.stream_chat(body.clone()).await {
+                    Ok(stream) => break Ok(stream),
+                    Err(error) => TransportError::from(error),
+                };
+                let TransportError::Capability { feature, .. } = &error else {
+                    break Err(error);
+                };
+                let Some(fields) = body.as_object_mut() else {
+                    break Err(error);
+                };
+                match feature.as_str() {
+                    "reasoning_effort" if fields.remove("reasoning_effort").is_some() => {}
+                    "stream_options.include_usage" if fields.remove("stream_options").is_some() => {
                     }
+                    "max_completion_tokens" if fields.contains_key("max_completion_tokens") => {
+                        let tokens = fields.remove("max_completion_tokens").unwrap();
+                        fields.insert("max_tokens".into(), tokens);
+                    }
+                    _ => break Err(error),
                 }
             }
         };

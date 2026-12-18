@@ -216,6 +216,7 @@ pub struct Chunk {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Choice {
+    #[serde(alias = "message")]
     pub delta: Delta,
     pub finish_reason: Option<String>,
 }

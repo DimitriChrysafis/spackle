@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -10,7 +11,7 @@ use spackle_core::config::agent::{ConfirmationMode, ConfirmationPolicy};
 use spackle_core::config::endpoint::{EndpointClass, EndpointInfo};
 use spackle_core::config::generation::ReasoningEffort;
 use spackle_core::config::{LoadedConfig, Loader};
-use spackle_llamacpp::LlamaCppClient;
+use spackle_llamacpp::{LlamaCppClient, LlamaTransport};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -120,6 +121,8 @@ impl ApiArg {
 
 #[derive(Debug, Parser)]
 struct DoctorArgs {
+    #[arg(long, help = "Print the full probe as JSON")]
+    json: bool,
     #[command(flatten)]
     endpoint: EndpointFlags,
 }
@@ -134,7 +137,7 @@ struct RunArgs {
     /// Root for file tools and working directory for shell commands.
     #[arg(long)]
     workspace: Option<PathBuf>,
-    /// Model name or alias served by the endpoint.
+    /// Model ID (auto selects a single available model).
     #[arg(long)]
     model: Option<String>,
     /// Generation profile name (e.g. fast, balanced, deep).
@@ -205,6 +208,7 @@ impl ReasoningArg {
 fn apply_reasoning(sampling: &mut SamplingParams, reasoning: Option<ReasoningArg>) {
     if let Some(reasoning) = reasoning {
         sampling.reasoning_effort = reasoning.to_effort();
+        sampling.enable_thinking = Some(reasoning != ReasoningArg::None);
     }
 }
 
@@ -236,7 +240,26 @@ async fn doctor(args: DoctorArgs) -> Result<()> {
         .probe()
         .await
         .with_context(|| format!("probe of {} failed", client.base_url()))?;
-    println!("{}", serde_json::to_string_pretty(&report)?);
+    if args.json || !std::io::stdout().is_terminal() {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("{}", report.base_url);
+        if let Some(models) = report.models.body["data"].as_array() {
+            for id in models.iter().filter_map(|model| model["id"].as_str()) {
+                println!("  {id}");
+            }
+            if models.is_empty() {
+                println!("No models available.");
+            }
+        }
+    }
+    if !report.models.supported {
+        bail!(
+            "model discovery failed at {}v1/models (HTTP {})",
+            report.base_url,
+            report.models.status
+        );
+    }
     Ok(())
 }
 
@@ -338,6 +361,38 @@ pub(crate) fn build_client(config: &spackle_core::config::Config) -> Result<Llam
         .map_err(|error| anyhow::anyhow!(error.to_string()))
 }
 
+async fn build_transport(
+    config: &spackle_core::config::Config,
+    requested: Option<&str>,
+) -> Result<LlamaTransport> {
+    let client = build_client(config)?;
+    let name = requested.unwrap_or(&config.endpoint.model).trim();
+    let model = if name == "auto" {
+        let models = client
+            .list_models()
+            .await
+            .context("model discovery failed, use --model to select a model directly")?;
+        let ids: Vec<_> = models
+            .iter()
+            .map(|model| model.id.trim())
+            .filter(|id| !id.is_empty())
+            .collect();
+        match ids.as_slice() {
+            [id] => (*id).to_owned(),
+            [] => bail!(
+                "no models listed at {}v1/models, load one or specify --model",
+                client.base_url()
+            ),
+            _ => bail!("choose a model with --model from {}", ids.join(", ")),
+        }
+    } else if name.is_empty() {
+        bail!("--model requires a model ID");
+    } else {
+        name.to_owned()
+    };
+    Ok(LlamaTransport::new(client, model))
+}
+
 pub(crate) fn detect_toolchain() -> Option<String> {
     let candidates = [
         "python3", "python", "node", "deno", "cargo", "rustc", "go", "javac", "gcc", "clang",
@@ -364,6 +419,9 @@ mod tests {
         assert_eq!(sampling.reasoning_effort, Some(ReasoningEffort::Medium));
         apply_reasoning(&mut sampling, Some(ReasoningArg::None));
         assert_eq!(sampling.reasoning_effort, None);
+        assert_eq!(sampling.enable_thinking, Some(false));
+        apply_reasoning(&mut sampling, Some(ReasoningArg::High));
+        assert_eq!(sampling.enable_thinking, Some(true));
     }
 
     fn load_project(config: &str, args: &[&str]) -> Result<LoadedConfig> {

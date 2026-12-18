@@ -3,7 +3,7 @@ version = 1
 [endpoint]
 mode = "attach"
 base_url = "http://127.0.0.1:8080"
-model = "qwen3.8-27b-local"
+model = "auto"
 # Request dialect. "llamacpp" sends llama.cpp sampling extensions and
 # chat_template_kwargs; "openai" restricts the body to standard Chat
 # Completions fields for generic OpenAI-compatible endpoints.

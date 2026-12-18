@@ -117,14 +117,16 @@ impl LlamaCppClient {
             Ok(url) => url,
             Err(err) => return Err(ClientError::InvalidEndpoint(err.to_string())),
         };
-        if !base_url.path().ends_with('/') {
-            base_url.set_path(&format!("{}/", base_url.path()));
-        }
+        let path = base_url.path().trim_end_matches('/');
+        let root = path.strip_suffix("/v1").unwrap_or(path);
+        base_url.set_path(&format!("{root}/"));
         let chat = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .build()?;
         let probe = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
             .timeout(PROBE_TIMEOUT)
             .build()?;
@@ -171,6 +173,30 @@ impl LlamaCppClient {
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
             return Err(ClientError::http(status, text));
+        }
+        if response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|header| header.to_str().ok())
+            .is_some_and(|mime| {
+                mime.split(';')
+                    .next()
+                    .is_some_and(|ty| ty.trim().eq_ignore_ascii_case("application/json"))
+            })
+        {
+            let value: Value = response.json().await?;
+            if value.get("error").is_some_and(|e| !e.is_null()) {
+                return Err(ClientError::http(status, value.to_string()));
+            }
+            if value["choices"].as_array().is_none_or(Vec::is_empty) {
+                return Err(ClientError::Malformed(
+                    "server returned JSON without choices".into(),
+                ));
+            }
+            let bytes = Bytes::from(format!("data: {value}\n\ndata: [DONE]\n\n"));
+            return Ok(Box::pin(futures_util::stream::once(
+                async move { Ok(bytes) },
+            )));
         }
         let stream = response
             .bytes_stream()
@@ -256,11 +282,9 @@ impl LlamaCppClient {
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
         Ok(EndpointProbe {
             path: path.to_owned(),
-            supported: !(matches!(
-                status,
-                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::NOT_IMPLEMENTED
-            ) || status.is_success()
-                && body.get("error").is_some_and(|error| !error.is_null())),
+            supported: status.is_success()
+                && body["error"].is_null()
+                && (path != "v1/models" || body["data"].is_array()),
             status: status.as_u16(),
             body,
         })

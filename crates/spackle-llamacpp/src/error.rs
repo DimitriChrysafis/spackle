@@ -14,10 +14,10 @@ pub enum ClientError {
     #[error("invalid endpoint: {0}")]
     InvalidEndpoint(String),
     /// Connection-level failure (DNS, connect, TLS, body decoding).
-    #[error("llama.cpp request failed: {0}")]
+    #[error("model request failed: {0}")]
     Request(#[from] reqwest::Error),
     /// The server answered with a non-2xx status.
-    #[error("llama.cpp returned HTTP {status}: {message}")]
+    #[error("model server returned HTTP {status}: {message}")]
     Http {
         status: u16,
         message: String,
@@ -46,12 +46,11 @@ impl ClientError {
             )
         });
         let retryable = matches!(status.as_u16(), 408 | 425 | 429 | 500 | 502 | 503 | 504);
-        let capability = looks_like_capability(&body).map(|feature| {
-            (
-                feature.to_owned(),
-                "the attached llama.cpp build does not accept this parameter; adjust the generation profile or server build".to_owned(),
-            )
-        });
+        let capability = if matches!(status.as_u16(), 200 | 400 | 422) {
+            looks_like_capability(&body).map(|feature| (feature.to_owned(), message.clone()))
+        } else {
+            None
+        };
         Self::Http {
             status: status.as_u16(),
             message,
@@ -89,6 +88,7 @@ fn looks_like_capability(body: &str) -> Option<&str> {
     for (needle, feature) in [
         ("chat_template_kwargs", "chat_template_kwargs"),
         ("reasoning_effort", "reasoning_effort"),
+        ("max_completion_tokens", "max_completion_tokens"),
         ("stream_options", "stream_options.include_usage"),
         ("parse_tool_calls", "parse_tool_calls"),
         ("unknown field", "request field"),
