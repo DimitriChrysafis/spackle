@@ -317,11 +317,17 @@ async fn read_guard_blocks_blind_edits_until_read() {
         "edit_file",
         json!({"path": "f.txt", "old_text": "alpha", "new_text": "A"}),
     );
+    assert!(editor.preflight(&blind).is_err());
     let err = run(&editor, &blind)
         .await
         .expect_err("blind edit must fail");
     assert!(err.to_string().contains("read_file"), "{err}");
 
+    assert!(
+        writer
+            .preflight(&call("write_file", json!({"path":"f.txt","content":"new"})))
+            .is_err()
+    );
     let blind_write = run(
         &writer,
         &call("write_file", json!({"path": "f.txt", "content": "new\n"})),
@@ -332,6 +338,7 @@ async fn read_guard_blocks_blind_edits_until_read() {
     run(&reader, &call("read_file", json!({"path": "f.txt"})))
         .await
         .unwrap();
+    assert!(editor.preflight(&blind).is_ok());
     run(&editor, &blind).await.expect("edit after read");
 
     run(

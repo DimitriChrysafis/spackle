@@ -5,12 +5,12 @@ use anyhow::{Context, Result, bail};
 use rustyline::{DefaultEditor, error::ReadlineError};
 use spackle_core::agent::{
     AllowAllGate, ApprovalGate, DenyAllGate, LoopConfig, SamplingParams, StreamEvent,
-    ToolDefinition, ToolRegistry, TurnContext, run_turn,
+    ToolDefinition, ToolRegistry, TurnContext, run_turn_with_tools,
 };
 use spackle_core::cancel::CancellationToken;
 use spackle_core::config::LoadedConfig;
 use spackle_core::event::EventKind;
-use spackle_core::message::{ContentBlock, Message, Role, Transcript};
+use spackle_core::message::{ContentBlock, Message, Role, ToolCall, Transcript};
 use spackle_core::prompt::{SystemPrompt, SystemPromptInput};
 use spackle_core::session::{SessionId, SessionPaths, SessionStore};
 use spackle_llamacpp::LlamaTransport;
@@ -22,7 +22,7 @@ use super::{
 };
 
 pub enum Mode {
-    Ask { json: bool },
+    Ask { json: bool, require_edit: bool },
     Chat,
 }
 
@@ -142,7 +142,9 @@ impl Harness {
             system = format!("{system}\n\n{}", assembled.as_str());
         }
 
-        if let Some(limit) = args.subagents {
+        let assigned = args.delegate.len() as u8;
+        let limit = args.subagents.unwrap_or(assigned);
+        if limit > 0 {
             let child_model = args
                 .subagent_model
                 .as_deref()
@@ -162,21 +164,47 @@ impl Harness {
                 ),
                 sampling: sampling.clone(),
                 config: *config,
-                remaining: limit.into(),
+                limit,
+                issued: 0.into(),
             }));
-            tools_schema.push(delegate::Delegate::schema(limit));
-            system.push_str("\nUse delegate for independent exploration or review. Verify reports before acting. Read files yourself before editing them.");
+            if assigned < limit {
+                tools_schema.push(delegate::Delegate::schema(limit - assigned));
+                system.push_str("\nSend independent delegation requests together.");
+            }
+            system.push_str("\nTreat worker reports as leads and the quoted source as evidence. Verify conclusions against the source files yourself, especially when combining reports. Read a file before editing it.");
         }
         if args.read_only {
             system.push_str("\nThis turn is read-only. Inspect the repository and report findings without edits or commands.");
+        }
+        if !args.no_tools && !args.read_only {
+            system.push_str("\nFor implementation requests, apply changes with edit_file or write_file. A proposed diff leaves the workspace unchanged. Read each target file yourself first. Run requested checks with run_command and inspect the exit code. Only report edits and test results confirmed by tools.");
         }
         (registry, tools_schema, system)
     }
 }
 
-pub async fn run(args: RunArgs, mode: Mode) -> Result<()> {
+pub async fn run(mut args: RunArgs, mode: Mode) -> Result<()> {
+    if args.delegate.len() > usize::from(args.subagents.unwrap_or(4)) {
+        bail!(
+            "too many --delegate tasks for this turn (limit {})",
+            args.subagents.unwrap_or(4)
+        );
+    }
+    if args.delegate.iter().any(|task| !delegate::valid_task(task)) {
+        bail!("--delegate needs a task of 1 to 4096 characters");
+    }
+    if args.subagent_model.is_some() && args.delegate.is_empty() && args.subagents.is_none() {
+        bail!("--subagent-model needs --subagents or --delegate");
+    }
     let chat = matches!(mode, Mode::Chat);
-    let json = matches!(mode, Mode::Ask { json: true });
+    let json = matches!(mode, Mode::Ask { json: true, .. });
+    let require_edit = matches!(
+        mode,
+        Mode::Ask {
+            require_edit: true,
+            ..
+        }
+    );
     let mut initial = (!args.prompt.is_empty()).then(|| args.prompt.join(" "));
     if !chat && initial.as_deref().is_none_or(|s| s.trim().is_empty()) {
         bail!("spackle ask needs a prompt");
@@ -249,7 +277,7 @@ pub async fn run(args: RunArgs, mode: Mode) -> Result<()> {
                         model,
                         harness.root.as_path().display(),
                         transcript.messages.len(),
-                        args.subagents.unwrap_or(0)
+                        args.subagents.unwrap_or(args.delegate.len() as u8)
                     );
                     continue;
                 }
@@ -278,10 +306,13 @@ pub async fn run(args: RunArgs, mode: Mode) -> Result<()> {
             system_prompt,
             tools_schema,
             sampling: harness.sampling.clone(),
-            config: harness.config,
+            config: LoopConfig {
+                require_edit,
+                ..harness.config
+            },
         };
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let printer = tokio::spawn(print_stream(rx, json, args.show_reasoning));
+        let printer = tokio::spawn(print_stream(rx, json, require_edit, args.show_reasoning));
 
         let cancel = CancellationToken::new();
         let signal = tokio::spawn({
@@ -293,18 +324,30 @@ pub async fn run(args: RunArgs, mode: Mode) -> Result<()> {
             }
         });
         let baseline = transcript.messages.len();
-        let outcome = run_turn(
+        let user = Message::user(prompt);
+        let initial_calls = args
+            .delegate
+            .drain(..)
+            .enumerate()
+            .map(|(i, task)| ToolCall {
+                id: format!("worker_{}_{i}", &user.id[..8]),
+                name: "delegate".into(),
+                arguments: serde_json::json!({"task":task}),
+            })
+            .collect();
+        let outcome = run_turn_with_tools(
             &context,
             session_id.as_str(),
             &mut transcript.messages,
-            Message::user(prompt),
+            user,
+            initial_calls,
             cancel,
             tx,
         )
         .await;
         signal.abort();
         printer.await?;
-        if !json {
+        if !json && !require_edit {
             println!();
         }
 
@@ -334,6 +377,9 @@ pub async fn run(args: RunArgs, mode: Mode) -> Result<()> {
                 );
             }
             Ok(outcome) => {
+                if require_edit {
+                    println!("{}", outcome.final_text);
+                }
                 eprintln!(
                     "({} step{})",
                     outcome.steps,
@@ -356,10 +402,11 @@ pub async fn run(args: RunArgs, mode: Mode) -> Result<()> {
 async fn print_stream(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
     json: bool,
+    require_edit: bool,
     show_reasoning: bool,
 ) {
     while let Some(event) = rx.recv().await {
-        if json {
+        if json || (require_edit && matches!(event, StreamEvent::TextDelta { .. })) {
             continue;
         }
         let mut out = std::io::stdout();

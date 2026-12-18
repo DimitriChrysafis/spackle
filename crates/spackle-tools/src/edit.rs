@@ -29,6 +29,28 @@ impl EditFile {
         Self { root, reads }
     }
 
+    fn target(&self, path: &str) -> Result<std::path::PathBuf, ToolError> {
+        let resolved = match self.root.resolve_existing(path) {
+            Ok(path) => path,
+            Err(error) => return Err(ToolError::Failed(error.to_string())),
+        };
+        if !resolved.is_file() {
+            return Err(ToolError::Failed(format!("{path} is not a regular file")));
+        }
+        if let Some(reads) = &self.reads
+            && !reads
+                .lock()
+                .map(|set| set.contains(&resolved))
+                .unwrap_or(false)
+        {
+            return Err(ToolError::Failed(format!(
+                "refusing to edit {path} before reading it; call read_file on it \
+                 first so old_text matches the real content"
+            )));
+        }
+        Ok(resolved)
+    }
+
     #[must_use]
     pub fn schema() -> ToolDefinition {
         ToolDefinition {
@@ -65,6 +87,11 @@ impl ToolExecutor for EditFile {
         false
     }
 
+    fn preflight(&self, call: &ToolCall) -> Result<(), ToolError> {
+        let path = required_str(&call.arguments, "path").map_err(ToolArgError::into_failed)?;
+        self.target(path).map(|_| ())
+    }
+
     fn requires_approval(&self, _call: &ToolCall) -> bool {
         true
     }
@@ -99,24 +126,7 @@ impl ToolExecutor for EditFile {
                 "old_text must not be empty; to create a file use write_file".to_owned(),
             ));
         }
-        let resolved = match self.root.resolve_existing(path) {
-            Ok(path) => path,
-            Err(error) => return Err(ToolError::Failed(error.to_string())),
-        };
-        if resolved.is_dir() {
-            return Err(ToolError::Failed(format!("{path} is a directory")));
-        }
-        if let Some(reads) = &self.reads
-            && !reads
-                .lock()
-                .map(|set| set.contains(&resolved))
-                .unwrap_or(true)
-        {
-            return Err(ToolError::Failed(format!(
-                "refusing to edit {path} before reading it; call read_file on it \
-                 first so old_text matches the real content"
-            )));
-        }
+        let resolved = self.target(path)?;
         let size = std::fs::metadata(&resolved)
             .map(|meta| meta.len())
             .unwrap_or(0);

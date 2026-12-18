@@ -27,6 +27,30 @@ impl WriteFile {
         Self { root, reads }
     }
 
+    fn target(&self, path: &str) -> Result<std::path::PathBuf, ToolError> {
+        let resolved = match self.root.resolve_new(path) {
+            Ok(path) => path,
+            Err(error) => return Err(ToolError::Failed(error.to_string())),
+        };
+        if resolved.exists() && !resolved.is_file() {
+            return Err(ToolError::Failed(format!("{path} is not a regular file")));
+        }
+        let existed = resolved.exists();
+        if existed
+            && let Some(reads) = &self.reads
+            && !reads
+                .lock()
+                .map(|set| set.contains(&resolved))
+                .unwrap_or(false)
+        {
+            return Err(ToolError::Failed(format!(
+                "refusing to overwrite {path} before reading it; call read_file \
+                 on it first, then write the full new content"
+            )));
+        }
+        Ok(resolved)
+    }
+
     #[must_use]
     pub fn schema() -> ToolDefinition {
         ToolDefinition {
@@ -85,6 +109,11 @@ impl ToolExecutor for WriteFile {
         false
     }
 
+    fn preflight(&self, call: &ToolCall) -> Result<(), ToolError> {
+        let path = required_str(&call.arguments, "path").map_err(ToolArgError::into_failed)?;
+        self.target(path).map(|_| ())
+    }
+
     fn requires_approval(&self, _call: &ToolCall) -> bool {
         true
     }
@@ -119,26 +148,8 @@ impl ToolExecutor for WriteFile {
                 content.len()
             )));
         }
-        let resolved = match self.root.resolve_new(path) {
-            Ok(path) => path,
-            Err(error) => return Err(ToolError::Failed(error.to_string())),
-        };
-        if resolved.is_dir() {
-            return Err(ToolError::Failed(format!("{path} is a directory")));
-        }
+        let resolved = self.target(path)?;
         let existed = resolved.exists();
-        if existed
-            && let Some(reads) = &self.reads
-            && !reads
-                .lock()
-                .map(|set| set.contains(&resolved))
-                .unwrap_or(true)
-        {
-            return Err(ToolError::Failed(format!(
-                "refusing to overwrite {path} before reading it; call read_file \
-                 on it first, then write the full new content"
-            )));
-        }
         Self::write_atomic(&resolved, content.as_bytes())
             .map_err(|err| ToolError::Failed(format!("cannot write {path}: {err}")))?;
         Ok(ToolOutput {

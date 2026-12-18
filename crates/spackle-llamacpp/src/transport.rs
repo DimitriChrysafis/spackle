@@ -209,6 +209,9 @@ impl InferenceTransport for LlamaTransport {
             true,
             self.client.api(),
         );
+        if request.require_tool {
+            body["tool_choice"] = serde_json::json!("required");
+        }
         let seed = format!("{}-{}", std::process::id(), crate::next_request_counter());
         let mut assembler = StepAssembler::new(seed);
         let connect = async {
@@ -224,7 +227,7 @@ impl InferenceTransport for LlamaTransport {
                     break Err(error);
                 };
                 match feature.as_str() {
-                    "reasoning_effort" if fields.remove("reasoning_effort").is_some() => {}
+                    "reasoning_effort" | "tool_choice" if fields.remove(feature).is_some() => {}
                     "stream_options.include_usage" if fields.remove("stream_options").is_some() => {
                     }
                     "max_completion_tokens" if fields.contains_key("max_completion_tokens") => {

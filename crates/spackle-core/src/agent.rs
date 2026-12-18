@@ -165,6 +165,7 @@ pub struct InferenceRequest {
     /// message.
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDefinition>,
+    pub require_tool: bool,
     pub sampling: SamplingParams,
 }
 
@@ -251,6 +252,10 @@ pub trait ToolExecutor: Send + Sync {
     /// concurrently. Mutating tools must return false (serialized).
     fn read_only(&self) -> bool {
         false
+    }
+
+    fn preflight(&self, _call: &ToolCall) -> Result<(), ToolError> {
+        Ok(())
     }
 
     /// True when the approval gate must be consulted before execution.
@@ -367,6 +372,7 @@ pub struct LoopConfig {
     pub max_turn_seconds: u64,
     /// Maximum concurrent read-only tool executions.
     pub tool_concurrency: usize,
+    pub require_edit: bool,
 }
 
 impl Default for LoopConfig {
@@ -378,6 +384,7 @@ impl Default for LoopConfig {
             max_model_retries: 1,
             max_turn_seconds: 0,
             tool_concurrency: 4,
+            require_edit: false,
         }
     }
 }
@@ -391,6 +398,7 @@ impl From<&AgentConfig> for LoopConfig {
             max_model_retries: config.max_model_retries,
             max_turn_seconds: config.max_turn_seconds,
             tool_concurrency: 4,
+            require_edit: false,
         }
     }
 }
@@ -476,6 +484,27 @@ pub async fn run_turn(
     cancel: CancellationToken,
     stream_events: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
 ) -> Result<TurnOutcome, AgentError> {
+    run_turn_with_tools(
+        context,
+        session_id,
+        transcript,
+        user_message,
+        Vec::new(),
+        cancel,
+        stream_events,
+    )
+    .await
+}
+
+pub async fn run_turn_with_tools(
+    context: &TurnContext<'_>,
+    session_id: &str,
+    transcript: &mut Vec<Message>,
+    user_message: Message,
+    initial_calls: Vec<ToolCall>,
+    cancel: CancellationToken,
+    stream_events: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
+) -> Result<TurnOutcome, AgentError> {
     let mut events = vec![AgentEvent::turn_started(session_id, 1)];
     transcript.push(user_message);
     let deadline = async {
@@ -488,7 +517,7 @@ pub async fn run_turn(
         biased;
         _ = cancel.cancelled() => Err("cancelled by user".to_owned()),
         _ = deadline => Err("turn exceeded its time budget".to_owned()),
-        result = run_steps(context, transcript, &cancel, stream_events, &mut events) => result,
+        result = run_steps(context, transcript, initial_calls, &cancel, stream_events, &mut events) => result,
     };
     match result {
         Ok((final_text, steps)) => {
@@ -519,24 +548,46 @@ pub async fn run_turn(
 async fn run_steps(
     context: &TurnContext<'_>,
     transcript: &mut Vec<Message>,
+    initial_calls: Vec<ToolCall>,
     cancel: &CancellationToken,
     stream_events: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
     events: &mut Vec<AgentEvent>,
 ) -> Result<(String, u32), String> {
     let mut detector = RepeatedCallDetector::new(context.config.repeated_call_limit);
+    if !initial_calls.is_empty() {
+        transcript.push(Message::assistant(
+            String::new(),
+            None,
+            initial_calls.clone(),
+        ));
+        run_batch(
+            context,
+            transcript,
+            &initial_calls,
+            &mut detector,
+            events,
+            cancel,
+        )
+        .await?;
+    }
+    let mut reminder_step = None;
     for step in 0..context.config.max_steps {
         if cancel.is_cancelled() {
             return Err("cancelled by user".to_owned());
         }
         let mut retries_left = context.config.max_model_retries;
         events.push(AgentEvent::inference_started(step));
-        let request = InferenceRequest {
+        let mut request = InferenceRequest {
             model: context.model.clone(),
             system: context.system_prompt.clone(),
             messages: transcript.clone(),
             tools: context.tools_schema.clone(),
+            require_tool: reminder_step == Some(step),
             sampling: context.sampling.clone(),
         };
+        if request.require_tool {
+            request.system.push_str("\nThe last response stopped without applying the requested edit. Call edit_file or write_file now, then use run_command for requested checks. Only finish once you have evidence or a concrete blocker.");
+        }
         let result = loop {
             match context
                 .transport
@@ -566,13 +617,7 @@ async fn run_steps(
             }
             _ => {}
         }
-        let tool_calls = result.tool_calls.clone();
-        let assistant = Message::assistant(
-            result.content.clone(),
-            (!result.reasoning.is_empty()).then(|| result.reasoning.clone()),
-            tool_calls.clone(),
-        );
-        transcript.push(assistant);
+        let tool_calls = result.tool_calls;
         events.push(AgentEvent::inference_finished(
             step,
             result.finish_reason.as_str(),
@@ -590,32 +635,70 @@ async fn run_steps(
             })));
         }
 
+        if context.config.require_edit && tool_calls.is_empty() {
+            let mut edits = events
+                .iter()
+                .filter(|event| {
+                    event.kind == crate::event::EventKind::ToolCallFinished
+                        && matches!(
+                            event.payload["name"].as_str(),
+                            Some("edit_file" | "write_file")
+                        )
+                })
+                .peekable();
+            let attempted = edits.peek().is_some();
+            if !edits.any(|event| event.payload["is_error"] == false) {
+                if !attempted && reminder_step.is_none() && step + 1 < context.config.max_steps {
+                    reminder_step = Some(step + 1);
+                    continue;
+                }
+                return Err("no successful edit_file or write_file call".into());
+            }
+        }
+        let assistant = Message::assistant(
+            result.content.clone(),
+            (!result.reasoning.is_empty()).then(|| result.reasoning.clone()),
+            tool_calls.clone(),
+        );
+        transcript.push(assistant);
         if tool_calls.is_empty() {
             return Ok((result.content, step + 1));
         }
-        let per_call = execute_tool_calls(
+        run_batch(
             context,
+            transcript,
             &tool_calls,
             &mut detector,
             events,
             cancel,
-            Instant::now(),
         )
         .await?;
-        for (call, (text, is_error)) in tool_calls.iter().zip(per_call) {
-            let bounded = bounded_output(text, context.config.max_tool_output_bytes);
-            transcript.push(Message::tool_result(
-                call.id.clone(),
-                call.name.clone(),
-                bounded,
-                is_error,
-            ));
-        }
     }
     Err(format!(
         "stopped after {} steps (max_steps)",
         context.config.max_steps
     ))
+}
+
+async fn run_batch(
+    context: &TurnContext<'_>,
+    transcript: &mut Vec<Message>,
+    tool_calls: &[ToolCall],
+    detector: &mut RepeatedCallDetector,
+    events: &mut Vec<AgentEvent>,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    let per_call = execute_tool_calls(context, tool_calls, detector, events, cancel).await?;
+    for (call, (text, is_error)) in tool_calls.iter().zip(per_call) {
+        let bounded = bounded_output(text, context.config.max_tool_output_bytes);
+        transcript.push(Message::tool_result(
+            call.id.clone(),
+            call.name.clone(),
+            bounded,
+            is_error,
+        ));
+    }
+    Ok(())
 }
 
 /// Execute a batch of tool calls in the order the model emitted them:
@@ -632,9 +715,8 @@ async fn execute_tool_calls(
     detector: &mut RepeatedCallDetector,
     events: &mut Vec<AgentEvent>,
     cancel: &CancellationToken,
-    started: Instant,
 ) -> std::result::Result<Vec<(String, bool)>, String> {
-    let mut results: Vec<Option<(String, bool)>> = vec![None; tool_calls.len()];
+    let mut results = vec![None; tool_calls.len()];
 
     // Validate the whole batch against the loop detector first: a repeated
     // loop aborts before any side effects.
@@ -657,9 +739,11 @@ async fn execute_tool_calls(
         let executor = context.tools.get(&call.name);
         let cancel = cancel.clone();
         async move {
+            let started = Instant::now();
+            let finish = |text, is_error| (index, (text, is_error, started.elapsed()));
             let (text, is_error) = match executor {
                 None => (format!("unknown tool `{}`", call.name), true),
-                Some(_) if call.arguments.is_string() => (
+                Some(_) if !call.arguments.is_object() => (
                     format!(
                         "invalid arguments for `{}`, expected a JSON object: {}",
                         call.name,
@@ -668,14 +752,16 @@ async fn execute_tool_calls(
                     true,
                 ),
                 Some(executor) => {
+                    if let Err(error) = executor.preflight(&call) {
+                        return finish(error.to_string(), true);
+                    }
                     if executor.requires_approval(&call) {
                         let detail = executor.describe(&call);
                         let decision = context.gate.decide_call(&call, &detail);
                         match decision {
                             ApprovalDecision::Allow => {}
                             ApprovalDecision::Deny => {
-                                return (
-                                    index,
+                                return finish(
                                     format!(
                                         "denied by approval policy: {detail}. Do not retry this exact action; choose a different approach or ask the user."
                                     ),
@@ -692,7 +778,7 @@ async fn execute_tool_calls(
                     }
                 }
             };
-            (index, text, is_error)
+            finish(text, is_error)
         }
     };
 
@@ -709,8 +795,8 @@ async fn execute_tool_calls(
             return Err("cancelled during tool execution".to_owned());
         }
         if !read_only(group[0]) {
-            let (index, text, is_error) = execute_one(group[0]).await;
-            results[index] = Some((text, is_error));
+            let (index, output) = execute_one(group[0]).await;
+            results[index] = Some(output);
             continue;
         }
         let mut wave: futures_util::stream::FuturesUnordered<_> =
@@ -719,37 +805,33 @@ async fn execute_tool_calls(
             if wave.len() >= context.config.tool_concurrency.max(1)
                 && let Some(finished) = wave.next().await
             {
-                let (idx, text, is_error) = finished;
-                results[idx] = Some((text, is_error));
+                let (idx, output) = finished;
+                results[idx] = Some(output);
                 if cancel.is_cancelled() {
                     return Err("cancelled during tool execution".to_owned());
                 }
             }
             wave.push(execute_one(index));
         }
-        while let Some((idx, text, is_error)) = wave.next().await {
-            results[idx] = Some((text, is_error));
+        while let Some((idx, output)) = wave.next().await {
+            results[idx] = Some(output);
             if cancel.is_cancelled() {
                 return Err("cancelled during tool execution".to_owned());
             }
         }
     }
 
-    let mut finished = Vec::new();
-    for (index, slot) in results.iter().enumerate() {
-        if let Some((text, is_error)) = slot {
-            events.push(AgentEvent::tool_call_started(
-                &tool_calls[index].id,
-                &tool_calls[index].name,
-            ));
-            events.push(AgentEvent::tool_call_finished(
-                &tool_calls[index].id,
-                &tool_calls[index].name,
-                *is_error,
-                started.elapsed().as_millis() as u64,
-            ));
-            finished.push((text.clone(), *is_error));
-        }
+    let mut finished = Vec::with_capacity(tool_calls.len());
+    for (call, slot) in tool_calls.iter().zip(results) {
+        let (text, is_error, elapsed) = slot.ok_or("missing tool result")?;
+        events.push(AgentEvent::tool_call_started(&call.id, &call.name));
+        events.push(AgentEvent::tool_call_finished(
+            &call.id,
+            &call.name,
+            is_error,
+            elapsed.as_millis() as u64,
+        ));
+        finished.push((text, is_error));
     }
     Ok(finished)
 }
@@ -1325,6 +1407,77 @@ mod tests {
             transcript[2].text().contains("ran "),
             "{}",
             transcript[2].text()
+        );
+    }
+
+    #[tokio::test]
+    async fn require_edit_rejects_unapplied_answers_with_one_retry() {
+        let scripted = Scripted::new(vec![result_stop("proposal"), result_stop("still no edit")]);
+        let registry = ToolRegistry::new();
+        let ctx = context(
+            &scripted,
+            &registry,
+            &DenyAllGate,
+            LoopConfig {
+                require_edit: true,
+                ..Default::default()
+            },
+        );
+        let mut messages = Vec::new();
+        let err = run_turn(
+            &ctx,
+            "ws",
+            &mut messages,
+            Message::user("implement"),
+            CancellationToken::new(),
+            sink().0,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.reason.contains("no successful edit"));
+        assert_eq!(messages.len(), 1);
+        assert_eq!(
+            err.events
+                .iter()
+                .filter(|e| e.kind == EventKind::InferenceStarted)
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn require_edit_does_not_retry_a_failed_edit() {
+        let scripted = Scripted::new(vec![
+            result_tools(vec![call("edit_file", serde_json::json!({"path":"a"}))]),
+            result_stop("could not edit"),
+        ]);
+        let registry = ToolRegistry::new();
+        let ctx = context(
+            &scripted,
+            &registry,
+            &DenyAllGate,
+            LoopConfig {
+                require_edit: true,
+                ..Default::default()
+            },
+        );
+        let err = run_turn(
+            &ctx,
+            "ws",
+            &mut vec![],
+            Message::user("implement"),
+            CancellationToken::new(),
+            sink().0,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.reason.contains("no successful edit"));
+        assert_eq!(
+            err.events
+                .iter()
+                .filter(|e| e.kind == EventKind::InferenceStarted)
+                .count(),
+            2
         );
     }
 

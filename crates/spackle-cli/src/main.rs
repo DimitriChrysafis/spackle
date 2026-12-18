@@ -41,6 +41,8 @@ enum Command {
         /// Print one JSON object with the answer, step count and tool metadata.
         #[arg(long, conflicts_with = "show_reasoning")]
         json: bool,
+        #[arg(long, conflicts_with_all=["read_only","no_tools","show_reasoning"], help="Require a successful edit_file or write_file call")]
+        require_edit: bool,
     },
     /// Start a conversation in the current workspace.
     Chat(RunArgs),
@@ -167,8 +169,15 @@ struct RunArgs {
     /// Allow up to N read-only sub-agents per turn (1 to 4).
     #[arg(long, conflicts_with = "no_tools", value_parser = clap::value_parser!(u8).range(1..=4))]
     subagents: Option<u8>,
+    #[arg(
+        long,
+        conflicts_with = "no_tools",
+        value_name = "TASK",
+        help = "Run a read-only task before the first answer (repeat up to four times)"
+    )]
+    delegate: Vec<String>,
     /// Model for delegated tasks on the same endpoint.
-    #[arg(long, requires = "subagents")]
+    #[arg(long)]
     subagent_model: Option<String>,
     /// Approve every tool action without prompting (use with care).
     #[arg(long)]
@@ -225,9 +234,11 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Doctor(args) => doctor(args).await,
-        Command::Ask { args, json } => {
-            conversation::run(args, conversation::Mode::Ask { json }).await
-        }
+        Command::Ask {
+            args,
+            json,
+            require_edit,
+        } => conversation::run(args, conversation::Mode::Ask { json, require_edit }).await,
         Command::Chat(args) => conversation::run(args, conversation::Mode::Chat).await,
         Command::Eval(args) => eval::run(args).await,
     }

@@ -34,7 +34,7 @@ spackle chat / ask
 
 ## Two workers and one edit
 
-Suppose the model asks one worker to trace a component and another to review its tests. Both calls can run at once. Each worker has a fresh transcript, a separate record of files read, and only three file inspection tools. Its own tool calls stay out of the parent conversation. If a worker fails, the parent receives a tool error and can continue.
+Suppose the model asks one worker to trace a component and another to review its tests. Both calls can run at once. Each worker has a fresh transcript, a separate record of files read, and only three file inspection tools. When you pass `--delegate`, Spackle starts these tasks before calling the main model. It uses the same budget, cancellation signal and tool registry as model-requested assignments. The parent sees the report with source references and short excerpts. The worker keeps its own conversation. If a worker fails, the parent receives a tool error and can continue.
 
 The parent receives both reports in request order, even when the second finishes first. It must read the component itself before editing it. Edits and commands run serially. A new user turn resets the read tracker and delegation limit. Cancelling the parent stops outstanding work.
 

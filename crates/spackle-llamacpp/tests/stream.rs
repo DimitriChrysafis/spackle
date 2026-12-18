@@ -123,6 +123,7 @@ fn base_request() -> InferenceRequest {
         system: "You are a careful coding agent.".to_owned(),
         messages: vec![Message::user("Say hi.")],
         tools: Vec::new(),
+        require_tool: false,
         sampling: SamplingParams::from(&profile),
     }
 }

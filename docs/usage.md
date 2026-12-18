@@ -26,11 +26,20 @@ spackle ask --model my-model --resume "Add a test for an expired cookie."
 spackle ask --model my-model --read-only --json "Review the router for missing auth checks."
 ```
 
-`--json` prints one object with `response`, `model`, `steps`, and `tools`. Each tool entry includes its name, call ID, duration, and error flag. Diagnostics go to stderr. Set `--max-steps` to cap model calls and `--timeout` to limit a turn in seconds.
+`--json` prints one object with `response`, `model`, `steps`, and `tools`. Each tool entry includes its name, call ID, duration, and error flag. Diagnostics go to stderr. To require an actual change in a script, pass `--require-edit` to `ask`. It returns a nonzero status unless `edit_file` or `write_file` succeeds. Spackle gives the model one more chance within its step budget if it only proposes an edit. It skips that retry if a file change was already attempted. Shell commands alone do not count as file edits. Set `--max-steps` to cap model calls and `--timeout` to limit a turn in seconds.
 
 ## Sub-agents
 
-`--subagents N` lets the model delegate up to N tasks per turn, from one to four. Delegation is off by default. Independent calls in the same batch run concurrently. Each worker starts with its own assignment and the project instructions. It can list, search, and read files. Only its report goes back to the parent.
+`--subagents N` lets the model delegate up to N tasks per turn, from one to four. Delegation is off by default. Independent calls in the same batch run concurrently. Each worker starts with its own assignment and the project instructions. It can list, search, and read files. The parent gets each report, the paths the worker read and up to 2 KiB of short source excerpts. The parent still has to read any file it wants to edit.
+
+To assign tasks directly, repeat `--delegate`. The workers run before the first parent response. The assignments count toward `--subagents` if you also set a limit. In chat they run once.
+
+```sh
+spackle ask --read-only \
+  --delegate "Trace the save button in src/Editor.tsx" \
+  --delegate "Review the update handler in src/api.ts" \
+  "Where can the same update be submitted twice?"
+```
 
 Workers cannot edit files, run commands, approve restricted reads, or spawn more workers. Each gets up to eight steps and five minutes within the parent turn. Use `--subagent-model` to select another model on the same server. Use `--read-only` to restrict the parent too, or `--no-tools` for plain chat.
 

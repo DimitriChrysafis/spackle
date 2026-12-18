@@ -304,20 +304,17 @@ pub fn usage_from_wire(wire: &UsageWire) -> Usage {
     }
 }
 
-/// Assemble streamed tool-call deltas into complete `ToolCall`s.
-///
-/// llama.cpp sends at most one tool-call delta per chunk: the first chunk
-/// for a call carries `id`/`name`; later chunks carry only an `arguments`
-/// fragment. A delta with an `id` or `name` starts a new call; a delta
-/// with neither appends to the currently open call. Streams that carry an
-/// OpenAI-style `index` may interleave parallel calls; then the open call
-/// is tracked per index instead of globally.
+#[derive(Default)]
+struct PendingCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
 pub struct ToolCallAssembler {
-    calls: Vec<ToolCall>,
-    /// Open call currently receiving argument fragments, if any.
+    calls: Vec<PendingCall>,
     open: Option<usize>,
-    /// Wire `index` -> position in `calls` for interleaved streams.
-    open_by_index: Vec<Option<usize>>,
+    open_by_index: BTreeMap<u32, usize>,
     fallback_seed: String,
 }
 
@@ -327,95 +324,69 @@ impl ToolCallAssembler {
         Self {
             calls: Vec::new(),
             open: None,
-            open_by_index: Vec::new(),
+            open_by_index: BTreeMap::new(),
             fallback_seed: request_seed,
         }
     }
 
-    /// Apply one delta's tool-call data (if any).
     pub fn apply(&mut self, delta: &Delta) {
-        for (position, item) in delta.tool_calls.iter().flatten().enumerate() {
-            let has_identity = item.id.is_some()
-                || item
-                    .function
-                    .as_ref()
-                    .is_some_and(|function| function.name.is_some());
-            let index = if has_identity {
-                let id = item
-                    .id
-                    .clone()
-                    .unwrap_or_else(|| format!("call-{}-{}", self.fallback_seed, self.calls.len()));
-                let name = item
-                    .function
-                    .as_ref()
-                    .and_then(|function| function.name.clone())
-                    .unwrap_or_default();
-                self.calls.push(ToolCall {
-                    id,
-                    name,
-                    arguments: Value::Null,
-                });
-                let index = self.calls.len() - 1;
-                self.open = Some(index);
-                if let Some(wire_index) = item.index {
-                    let slot = wire_index as usize;
-                    if self.open_by_index.len() <= slot {
-                        self.open_by_index.resize(slot + 1, None);
+        for item in delta.tool_calls.iter().flatten() {
+            let id = item.id.as_deref().filter(|s| !s.is_empty());
+            let function = item.function.as_ref();
+            let name = function
+                .and_then(|f| f.name.as_deref())
+                .filter(|s| !s.is_empty());
+            let existing = match item.index {
+                Some(index) => self.open_by_index.get(&index).copied().filter(|&slot| {
+                    id.is_none_or(|id| self.calls[slot].id.is_empty() || id == self.calls[slot].id)
+                }),
+                None => self.open.filter(|&slot| {
+                    let call = &self.calls[slot];
+                    match id {
+                        Some(id) => call.id == id,
+                        None => name.is_none() || call.name.is_empty(),
                     }
-                    self.open_by_index[slot] = Some(index);
-                }
-                index
-            } else {
-                // Continuation fragment: on indexed streams resolve through
-                // the index so interleaved parallel calls do not mix
-                // arguments; otherwise append to the open call.
-                let resolved = item
-                    .index
-                    .and_then(|i| self.open_by_index.get(i as usize).copied().flatten())
-                    .or(self.open);
-                match resolved {
-                    Some(index) => index,
-                    None => {
-                        // Defensive: an arguments-only delta with no open
-                        // call (should not happen from llama.cpp).
-                        let id = format!("call-{}-{}", self.fallback_seed, self.calls.len());
-                        self.calls.push(ToolCall {
-                            id,
-                            name: String::new(),
-                            arguments: Value::Null,
-                        });
-                        let index = self.calls.len() - 1;
-                        self.open = Some(index);
-                        index
-                    }
-                }
+                }),
             };
-            if let Some(fragment) = &item
-                .function
-                .as_ref()
-                .and_then(|function| function.arguments.clone())
-                && !fragment.is_empty()
-            {
-                match &mut self.calls[index].arguments {
-                    Value::String(raw) => raw.push_str(fragment),
-                    other => *other = Value::String(fragment.clone()),
-                }
+            let slot = existing.unwrap_or_else(|| {
+                self.calls.push(PendingCall::default());
+                self.calls.len() - 1
+            });
+            if let Some(index) = item.index {
+                self.open_by_index.insert(index, slot);
             }
-            let _ = position;
+            self.open = Some(slot);
+            let call = &mut self.calls[slot];
+            if let Some(id) = id {
+                id.clone_into(&mut call.id);
+            }
+            if let Some(name) = name
+                && call.name != name
+            {
+                call.name.push_str(name);
+            }
+            if let Some(fragment) = function.and_then(|f| f.arguments.as_deref()) {
+                call.arguments.push_str(fragment);
+            }
         }
     }
 
-    /// Finalize: parse the accumulated argument text. Text that is not valid
-    /// JSON stays a `Value::String` so the call is reported as invalid.
     pub fn finish(self) -> Vec<ToolCall> {
         self.calls
             .into_iter()
-            .map(|mut call| {
-                call.arguments = match call.arguments {
-                    Value::String(raw) if !raw.trim().is_empty() => parse_arguments(raw),
-                    _ => Value::Object(Default::default()),
-                };
-                call
+            .enumerate()
+            .map(|(index, call)| ToolCall {
+                id: if call.id.is_empty() {
+                    format!("call-{}-{index}", self.fallback_seed)
+                } else {
+                    call.id
+                },
+                name: call.name,
+                arguments: if call.arguments.trim().is_empty() {
+                    Value::Object(Default::default())
+                } else {
+                    parse_arguments(call.arguments)
+                },
             })
             .collect()
     }
@@ -661,6 +632,36 @@ mod tests {
             assembler.apply(&delta);
         }
         assembler.finish()
+    }
+
+    #[test]
+    fn split_identity_and_repeated_metadata_stay_in_the_same_call() {
+        let calls = assemble(&[
+            json!({"index":0,"id":"a"}),
+            json!({"index":1,"id":"b","function":{"name":"read_file","arguments":"{"}}),
+            json!({"index":0,"function":{"name":"dele","arguments":"{"}}),
+            json!({"index":1,"id":"b","function":{"name":"read_file","arguments":"\"path\":\"app.js\"}"}}),
+            json!({"index":0,"id":"","function":{"name":"gate","arguments":"\"task\":\"trace\"}"}}),
+        ]);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "a");
+        assert_eq!(calls[0].name, "delegate");
+        assert_eq!(calls[0].arguments, json!({"task":"trace"}));
+        assert_eq!(calls[1].name, "read_file");
+        assert_eq!(calls[1].arguments, json!({"path":"app.js"}));
+    }
+
+    #[test]
+    fn sparse_indices_do_not_append_to_an_unrelated_call() {
+        let calls = assemble(&[
+            json!({"index":2,"id":"a","function":{"name":"read_file","arguments":"{}"}}),
+            json!({"index":u32::MAX,"function":{"arguments":"{"}}),
+            json!({"index":u32::MAX,"id":"b","function":{"name":"delegate","arguments":"}"}}),
+        ]);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].arguments, json!({}));
+        assert_eq!(calls[1].id, "b");
+        assert_eq!(calls[1].arguments, json!({}));
     }
 
     #[test]

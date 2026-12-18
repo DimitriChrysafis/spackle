@@ -123,8 +123,11 @@ async fn parallel_delegates_use_separate_histories_and_return_in_order() {
                 }
                 ("parent only",6) => {
                     assert_eq!(messages[3]["tool_call_id"],"a");
-                    assert_eq!(messages[3]["content"],"entry report");
-                    assert_eq!(messages[4]["content"],"review report");
+                    let report = messages[3]["content"].as_str().unwrap();
+                    assert!(report.starts_with("entry report\n\nFiles read: [\"index.ts\"]"));
+                    assert!(report.contains("1|export const answer = 42"));
+                    assert!(!report.contains("hidden"));
+                    assert!(messages[4]["content"].as_str().unwrap().starts_with("review report\n\nNo files opened"));
                     assert!(messages[5]["content"].as_str().unwrap().contains("limit reached"));
                     json!({"tool_calls":[call("d","edit_file",json!({"path":"index.ts","old_text":"42","new_text":"7"}))]})
                 }
@@ -314,7 +317,7 @@ async fn chat_refreshes_the_delegation_budget_each_turn() {
             if last["role"] == "user" {
                 json!({"tool_calls":[call("a","delegate",json!({"task":"review"}))]})
             } else {
-                assert_eq!(last["content"], "report");
+                assert!(last["content"].as_str().unwrap().starts_with("report"));
                 json!({"content":"ok"})
             }
         },
@@ -369,4 +372,134 @@ async fn model_discovery_selects_only_an_unambiguous_id() {
             assert!(String::from_utf8_lossy(&output.stderr).contains("--model"));
         }
     }
+}
+
+#[tokio::test]
+async fn assigned_workers_run_before_the_first_parent_request_and_only_once() {
+    let workspace = tempfile::tempdir().unwrap();
+    let barrier = Arc::new(Barrier::new(2));
+    let output = run(
+        &workspace,
+        &[
+            "chat",
+            "--read-only",
+            "--delegate",
+            "slow",
+            "--delegate",
+            "quick",
+            "--subagent-model",
+            "worker",
+            "--no-journal",
+        ],
+        "start\nfollow up\n",
+        move |body| {
+            let barrier = barrier.clone();
+            async move {
+                let messages = body["messages"].as_array().unwrap();
+                assert!(!tools(&body).contains(&"delegate"));
+                if body["model"] == "worker" {
+                    assert_eq!(messages.len(), 2);
+                    barrier.wait().await;
+                    return match messages[1]["content"].as_str().unwrap() {
+                        "slow" => {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            json!({"content":"slow answer"})
+                        }
+                        "quick" => json!({"content":"quick answer"}),
+                        _ => panic!("unexpected assignment"),
+                    };
+                }
+                assert_eq!(messages[2]["tool_calls"].as_array().unwrap().len(), 2);
+                for (index, word) in ["slow", "quick"].into_iter().enumerate() {
+                    let tool = &messages[2]["tool_calls"][index];
+                    assert_eq!(tool["function"]["name"], "delegate");
+                    assert_eq!(messages[index + 3]["tool_call_id"], tool["id"]);
+                    assert!(
+                        messages[index + 3]["content"]
+                            .as_str()
+                            .unwrap()
+                            .starts_with(word)
+                    );
+                }
+                match messages.len() {
+                    5 => json!({"content":"both done"}),
+                    7 => json!({"content":"followed up"}),
+                    _ => panic!("unexpected parent transcript"),
+                }
+            }
+        },
+    )
+    .await;
+    assert_eq!(output, "both done\nfollowed up\n");
+}
+
+#[tokio::test]
+async fn explicit_tasks_share_the_limit_and_isolate_worker_failures() {
+    let workspace = tempfile::tempdir().unwrap();
+    let result=run(&workspace,&["ask","--subagent-model","worker","--delegate","broken","--subagents","2","--no-journal","--json","inspect"],"",|body|async move {
+        let messages=body["messages"].as_array().unwrap();
+        if body["model"]=="worker" {
+            return match messages[1]["content"].as_str().unwrap(){
+                "broken"=>json!({"content":""}),
+                "good"=>json!({"content":"success"}),
+                _=>panic!("exceeded budget")
+            };
+        }
+        if messages.len()==4 {
+            assert!(tools(&body).contains(&"delegate"));
+            assert!(messages[3]["content"].as_str().unwrap().contains("failed"));
+            json!({"tool_calls":[call("b","delegate",json!({"task":"good"})),call("c","delegate",json!({"task":"extra"}))]})
+        } else {
+            assert!(messages[5]["content"].as_str().unwrap().starts_with("success"));
+            assert!(messages[6]["content"].as_str().unwrap().contains("limit reached"));
+            json!({"content":"done"})
+        }
+    }).await;
+    let result: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(result["response"], "done");
+    assert_eq!(result["tools"][0]["is_error"], true);
+    assert_eq!(result["tools"][1]["is_error"], false);
+    assert_eq!(result["tools"][2]["is_error"], true);
+}
+
+#[test]
+fn bad_assignments_fail_before_sending_any_requests() {
+    for args in [
+        vec!["--subagents", "1", "--delegate", "one", "--delegate", "two"],
+        vec!["--delegate", "   "],
+        vec!["--delegate", "one", "--no-tools"],
+        vec!["--subagent-model", "worker"],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_spackle"))
+            .args(["ask", "read"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--delegate"));
+    }
+}
+
+#[tokio::test]
+async fn require_edit_recovers_from_a_proposed_diff_and_only_prints_verified_output() {
+    let workspace = tempfile::tempdir().unwrap();
+    let output=run(&workspace,&["ask","--require-edit","--yes","--no-journal","implement"],"",|body| async move {
+        let messages=body["messages"].as_array().unwrap();
+        if messages.len()==4 {
+            assert_eq!(messages[3]["tool_call_id"],"edit");
+            assert!(body.get("tool_choice").is_none());
+            return json!({"content":"created"});
+        }
+        if messages[0]["content"].as_str().unwrap().contains("last response stopped") {
+            assert_eq!(body["tool_choice"],"required");
+            json!({"tool_calls":[call("edit","write_file",json!({"path":"file.txt","content":"yes"}))]})
+        } else {
+            json!({"content":"a proposal"})
+        }
+    }).await;
+    assert_eq!(output, "created\n");
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("file.txt")).unwrap(),
+        "yes"
+    );
 }

@@ -88,6 +88,7 @@ fn looks_like_capability(body: &str) -> Option<&str> {
     for (needle, feature) in [
         ("chat_template_kwargs", "chat_template_kwargs"),
         ("reasoning_effort", "reasoning_effort"),
+        ("tool_choice", "tool_choice"),
         ("max_completion_tokens", "max_completion_tokens"),
         ("stream_options", "stream_options.include_usage"),
         ("parse_tool_calls", "parse_tool_calls"),
