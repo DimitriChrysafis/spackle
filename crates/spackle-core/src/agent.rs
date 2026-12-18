@@ -330,9 +330,12 @@ pub enum ApprovalDecision {
     Deny,
 }
 
-/// Approval gate (TUI confirms interactively; headless denies by default).
 pub trait ApprovalGate: Send + Sync {
     fn decide(&self, tool: &str, detail: &str) -> ApprovalDecision;
+
+    fn decide_call(&self, call: &ToolCall, detail: &str) -> ApprovalDecision {
+        self.decide(&call.name, detail)
+    }
 }
 
 /// Deny every approval request (safe headless default).
@@ -667,7 +670,7 @@ async fn execute_tool_calls(
                 Some(executor) => {
                     if executor.requires_approval(&call) {
                         let detail = executor.describe(&call);
-                        let decision = context.gate.decide(&call.name, &detail);
+                        let decision = context.gate.decide_call(&call, &detail);
                         match decision {
                             ApprovalDecision::Allow => {}
                             ApprovalDecision::Deny => {

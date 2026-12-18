@@ -29,6 +29,7 @@ ignore = "0.4"
 proptest = "1.7"
 regex = "1.11"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2", "charset", "json", "stream"] }
+rustyline = { version = "16", default-features = false }
 rustix = { version = "1.1", features = ["process"] }
 schemars = "1.0"
 serde = { version = "1.0", features = ["derive"] }

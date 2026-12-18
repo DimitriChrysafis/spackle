@@ -104,11 +104,13 @@ async fn parallel_delegates_use_separate_histories_and_return_in_order() {
     )
     .unwrap();
     std::fs::write(workspace.path().join(".env"), "hidden").unwrap();
+    std::fs::write(workspace.path().join("AGENTS.md"), "Run the unit tests.").unwrap();
     let barrier = Arc::new(Barrier::new(2));
     let output = run(&workspace, &["ask","parent only","--yes","--no-journal","--subagents","2","--subagent-model","worker"],"", move |body| {
         let barrier = barrier.clone();
         async move {
             let messages = body["messages"].as_array().unwrap();
+            assert!(messages[0]["content"].as_str().unwrap().contains("Run the unit tests."));
             let prompt = messages[1]["content"].as_str().unwrap();
             match (prompt, messages.len()) {
                 ("parent only",2) => {
@@ -187,4 +189,136 @@ async fn read_only_mode_rejects_unadvertised_tools() {
     )
     .await;
     assert_eq!(output.trim(), "read only");
+}
+
+#[tokio::test]
+async fn chat_resumes_complete_batches_and_clear_persists() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("app.ts"), "export const port = 80").unwrap();
+    let output = run(
+        &workspace,
+        &["chat"],
+        "one\ntwo\n/exit\n",
+        |body| async move {
+            let messages = body["messages"].as_array().unwrap();
+            match messages.len() {
+                2 => json!({"tool_calls":[
+                    call("a","read_file",json!({"path":"app.ts"})),
+                    call("b","list_files",json!({}))
+                ]}),
+                5 => json!({"content":"first"}),
+                7 => {
+                    assert_eq!(messages[5]["content"], "first");
+                    assert_eq!(messages[6]["content"], "two");
+                    json!({"content":"second"})
+                }
+                other => panic!("unexpected message count {other}"),
+            }
+        },
+    )
+    .await;
+    assert_eq!(output, "first\nsecond\n");
+    let next = run(
+        &workspace,
+        &["chat", "--resume"],
+        "/status\nthree\n/compact\n/exit\n",
+        |body| async move {
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), 9);
+            assert_eq!(messages[1]["content"], "one");
+            assert_eq!(messages[2]["tool_calls"].as_array().unwrap().len(), 2);
+            assert_eq!(messages[3]["tool_call_id"], "a");
+            assert_eq!(messages[4]["tool_call_id"], "b");
+            assert_eq!(messages[7]["content"], "second");
+            assert_eq!(messages[8]["content"], "three");
+            json!({"content":"third"})
+        },
+    )
+    .await;
+    assert_eq!(next, "third\n");
+    let compacted = run(
+        &workspace,
+        &["chat", "--resume"],
+        "summary\n/clear\n/exit\n",
+        |body| async move {
+            let messages = body["messages"].as_array().unwrap();
+            let text: Vec<_> = messages[1..]
+                .iter()
+                .map(|msg| msg["content"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                text,
+                ["one", "first", "two", "second", "three", "third", "summary"]
+            );
+            json!({"content":"short"})
+        },
+    )
+    .await;
+    assert_eq!(compacted, "short\n");
+    let fresh = run(
+        &workspace,
+        &["ask", "--resume", "four"],
+        "",
+        |body| async move {
+            assert_eq!(body["messages"].as_array().unwrap().len(), 2);
+            assert_eq!(body["messages"][1]["content"], "four");
+            json!({"content":"new"})
+        },
+    )
+    .await;
+    assert_eq!(fresh, "new\n");
+}
+
+#[tokio::test]
+async fn json_output_is_one_document_without_raw_tool_data() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(workspace.path().join("app.ts"), "private file content").unwrap();
+    let output = run(&workspace, &["ask","--json","inspect"],"",|body| async move {
+        if body["messages"].as_array().unwrap().len() == 2 {
+            json!({"content":"inspecting","tool_calls":[call("r","read_file",json!({"path":"app.ts"}))]})
+        } else {
+            json!({"content":"done"})
+        }
+    }).await;
+    let result: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(result["model"], "parent");
+    assert_eq!(result["steps"], 2);
+    assert_eq!(result["response"], "done");
+    assert_eq!(result["tools"][0]["name"], "read_file");
+    assert_eq!(result["tools"][0]["is_error"], false);
+    assert!(!output.contains("app.ts"));
+    assert!(!output.contains("private file content"));
+}
+
+#[tokio::test]
+async fn chat_refreshes_the_delegation_budget_each_turn() {
+    let workspace = tempfile::tempdir().unwrap();
+    let output = run(
+        &workspace,
+        &[
+            "chat",
+            "--subagents",
+            "1",
+            "--subagent-model",
+            "worker",
+            "--no-journal",
+        ],
+        "one\ntwo\n",
+        |body| async move {
+            let messages = body["messages"].as_array().unwrap();
+            if body["model"] == "worker" {
+                assert_eq!(messages.len(), 2);
+                return json!({"content":"report"});
+            }
+            let last = messages.last().unwrap();
+            if last["role"] == "user" {
+                json!({"tool_calls":[call("a","delegate",json!({"task":"review"}))]})
+            } else {
+                assert_eq!(last["content"], "report");
+                json!({"content":"ok"})
+            }
+        },
+    )
+    .await;
+    assert_eq!(output, "ok\nok\n");
 }

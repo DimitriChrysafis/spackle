@@ -1,13 +1,3 @@
-//! Append-only JSONL session journals, keyed by canonical workspace path.
-//!
-//! Layout (under the state directory):
-//!   sessions/<ws-XXXXXXXXXXXXXXXX>.jsonl
-//!   checkpoints/<ws-XXXXXXXXXXXXXXXX>.jsonl
-//!
-//! Every line is one self-describing record; the file is the source of
-//! truth and is only ever appended to (or atomically replaced on
-//! checkpoint), never mutated in place.
-
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -19,12 +9,14 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::PRODUCT_NAME;
-use crate::message::Transcript;
+use crate::event::{AgentEvent, EventKind};
+use crate::message::{ContentBlock, Message, Transcript};
 
 /// Journal record kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionRecordKind {
+    Turn,
     /// A message (user, assistant, or tool result).
     Message,
     /// A tool call (assistant-initiated).
@@ -179,21 +171,53 @@ impl SessionStore {
     pub fn append(&mut self, mut record: SessionRecord) -> Result<u64, SessionError> {
         record.seq = self.next_seq;
         self.next_seq += 1;
-        let line = serde_json::to_string(&record)?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.path)?;
-        file.write_all(line.as_bytes())?;
-        file.write_all(b"\n")?;
+        let mut line = serde_json::to_vec(&record)?;
+        line.push(b'\n');
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.create(true).append(true).open(&self.path)?;
+        file.write_all(&line)?;
         file.sync_all()?;
         Ok(record.seq)
+    }
+
+    pub fn append_turn(
+        &mut self,
+        messages: &[Message],
+        events: &[AgentEvent],
+        model: &str,
+        reset: bool,
+    ) -> Result<u64, SessionError> {
+        let complete = events
+            .last()
+            .is_some_and(|e| e.kind == EventKind::TurnCompleted);
+        let kind = if complete {
+            SessionRecordKind::Turn
+        } else {
+            SessionRecordKind::Meta
+        };
+        let mut record = SessionRecord::new(&self.session_id, kind);
+        record.model = Some(model.to_owned());
+        let mut messages = messages.to_vec();
+        for message in &mut messages {
+            message
+                .blocks
+                .retain(|block| !matches!(block, ContentBlock::Reasoning { .. }));
+        }
+        record.extra = Some(serde_json::json!({
+            "messages": messages, "events": events, "reset": reset
+        }));
+        self.append(record)
     }
 
     /// Convenience: append a full transcript snapshot as a checkpoint record.
     pub fn checkpoint(&mut self, transcript: &Transcript) -> Result<u64, SessionError> {
         let mut record = SessionRecord::new(&self.session_id, SessionRecordKind::Checkpoint);
-        record.extra = Some(serde_json::to_value(transcript).unwrap_or_default());
+        record.extra = Some(serde_json::to_value(transcript)?);
         self.append(record)
     }
 
@@ -235,6 +259,21 @@ impl SessionStore {
         let mut transcript = Transcript::default();
         for record in &records {
             match record.kind {
+                SessionRecordKind::Turn | SessionRecordKind::Checkpoint => {
+                    let extra =
+                        record
+                            .extra
+                            .as_ref()
+                            .ok_or_else(|| SessionError::InvalidRecord {
+                                seq: record.seq,
+                                reason: "missing transcript".into(),
+                            })?;
+                    if record.kind == SessionRecordKind::Checkpoint || extra["reset"] == true {
+                        transcript.messages.clear();
+                    }
+                    let turn: Transcript = Transcript::deserialize(extra)?;
+                    transcript.messages.extend(turn.messages);
+                }
                 SessionRecordKind::Message => {
                     if let (Some(role), Some(content)) = (&record.role, &record.content) {
                         let message = match role.as_str() {
@@ -274,8 +313,15 @@ impl SessionStore {
                         transcript.push(crate::message::Message::tool_result(
                             call_id.clone(),
                             record.tool.clone().unwrap_or_default(),
-                            serde_json::to_string(result).unwrap_or_default(),
-                            false,
+                            result
+                                .get("output")
+                                .and_then(JsonValue::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| result.to_string()),
+                            result
+                                .get("is_error")
+                                .and_then(JsonValue::as_bool)
+                                .unwrap_or(false),
                         ));
                     }
                 }
@@ -341,13 +387,25 @@ impl SessionInfo {
             ),
             |(events, messages, model, updated), record| {
                 let events = events + 1;
-                let messages = if record.kind == SessionRecordKind::Message {
-                    messages + 1
-                } else {
-                    messages
-                };
+                let messages = messages
+                    + match record.kind {
+                        SessionRecordKind::Message => 1,
+                        SessionRecordKind::Turn => record
+                            .extra
+                            .as_ref()
+                            .and_then(|e| e["messages"].as_array())
+                            .map_or(0, |m| m.len() as u64),
+                        _ => 0,
+                    };
                 let model = match &record.model {
-                    Some(name) if record.kind == SessionRecordKind::Message => Some(name.clone()),
+                    Some(name)
+                        if matches!(
+                            record.kind,
+                            SessionRecordKind::Message | SessionRecordKind::Turn
+                        ) =>
+                    {
+                        Some(name.clone())
+                    }
                     _ => model,
                 };
                 (events, messages, model, record.timestamp.max(updated))
@@ -355,19 +413,19 @@ impl SessionInfo {
         );
         let name = records
             .iter()
-            .find(|record| {
-                record.kind == SessionRecordKind::Message && record.role.as_deref() == Some("user")
+            .find_map(|record| match record.kind {
+                SessionRecordKind::Turn => {
+                    record.extra.as_ref()?["messages"][0]["blocks"][0]["text"].as_str()
+                }
+                SessionRecordKind::Message if record.role.as_deref() == Some("user") => {
+                    record.content.as_deref()
+                }
+                _ => None,
             })
-            .map(|record| {
-                record
-                    .content
-                    .as_deref()
-                    .unwrap_or("")
-                    .chars()
-                    .take(60)
-                    .collect()
-            })
-            .unwrap_or_else(|| "spackle session".to_owned());
+            .unwrap_or("spackle session")
+            .chars()
+            .take(60)
+            .collect();
         Self {
             id: records[0].session_id.clone(),
             name,
@@ -507,6 +565,61 @@ mod tests {
         assert_eq!(info.message_count, 2);
         assert_eq!(info.name, "hello");
         assert_eq!(info.last_model.as_deref(), Some("qwen3.8-27b-local"));
+    }
+
+    #[test]
+    fn resume_preserves_tool_batches_and_ignores_failed_turns() {
+        use crate::message::ToolCall;
+        let dir = tempfile_dir();
+        let id = SessionId::from_workspace(&dir);
+        let mut store = SessionStore::open(&dir, id.clone()).unwrap();
+        let done = [AgentEvent::turn_completed(id.as_str(), 2)];
+        let calls: Vec<_> = ["a", "b"]
+            .into_iter()
+            .map(|id| ToolCall {
+                id: id.to_owned(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": id}),
+            })
+            .collect();
+        let turn = vec![
+            Message::user("inspect"),
+            Message::assistant(
+                "reading".into(),
+                Some("private thoughts".into()),
+                calls.clone(),
+            ),
+            Message::tool_result("a".into(), "read_file".into(), "first".into(), false),
+            Message::tool_result("b".into(), "read_file".into(), "second".into(), true),
+            Message::assistant("done".into(), None, vec![]),
+        ];
+        store.append_turn(&turn, &done, "test", true).unwrap();
+        store
+            .append_turn(
+                &turn[..2],
+                &[AgentEvent::turn_failed(id.as_str(), "error")],
+                "test",
+                false,
+            )
+            .unwrap();
+        let prior = store.load_transcript().unwrap();
+        assert_eq!(prior.messages.len(), 5);
+        assert_eq!(prior.messages[1].tool_calls(), calls);
+        assert_eq!(prior.messages[3].blocks, turn[3].blocks);
+        assert!(
+            !std::fs::read_to_string(store.path())
+                .unwrap()
+                .contains("private thoughts")
+        );
+        let info = SessionInfo::from_records(&store.read_all().unwrap());
+        assert_eq!(info.name, "inspect");
+        assert_eq!(info.message_count, 5);
+        store.append_turn(&turn, &done, "test", false).unwrap();
+        assert_eq!(store.load_transcript().unwrap().messages.len(), 10);
+        store.append_turn(&turn, &done, "test", true).unwrap();
+        assert_eq!(store.load_transcript().unwrap().messages.len(), 5);
+        store.checkpoint(&Transcript::default()).unwrap();
+        assert!(store.load_transcript().unwrap().messages.is_empty());
     }
 
     #[test]

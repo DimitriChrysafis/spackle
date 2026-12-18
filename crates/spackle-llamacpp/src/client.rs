@@ -256,10 +256,11 @@ impl LlamaCppClient {
             .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()));
         Ok(EndpointProbe {
             path: path.to_owned(),
-            supported: !matches!(
+            supported: !(matches!(
                 status,
                 reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::NOT_IMPLEMENTED
-            ),
+            ) || status.is_success()
+                && body.get("error").is_some_and(|error| !error.is_null())),
             status: status.as_u16(),
             body,
         })

@@ -624,3 +624,25 @@ fn endpoint_policy_enforced_at_construction() {
     let public = LlamaCppClient::with_policy("http://llama.example.com:8080", true);
     assert!(public.is_err(), "public endpoints are always rejected");
 }
+
+#[tokio::test]
+async fn probe_rejects_error_envelopes_returned_with_success_status() {
+    use axum::{Json, Router, routing::get};
+    use serde_json::json;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { Json(json!({"data": [], "error": null})) }),
+        )
+        .fallback(|| async { Json(json!({"error":"Unexpected endpoint or method."})) });
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let result = LlamaCppClient::new(&url).unwrap().probe().await.unwrap();
+    server.abort();
+    assert!(result.models.supported);
+    assert_eq!(result.health.status, 200);
+    assert!(!result.health.supported);
+    assert!(!result.slots.supported);
+}

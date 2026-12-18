@@ -16,6 +16,7 @@ clap.workspace = true
 futures-util.workspace = true
 globset.workspace = true
 ignore.workspace = true
+rustyline.workspace = true
 spackle-core = { path = "../spackle-core" }
 spackle-llamacpp = { path = "../spackle-llamacpp" }
 spackle-tools = { path = "../spackle-tools" }
