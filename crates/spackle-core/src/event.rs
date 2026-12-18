@@ -1,7 +1,3 @@
-//! Deterministic domain events. Events are the journal currency: the same
-//! state transitions always produce the same event sequence, which makes
-//! resume, audit, and TUI replay possible.
-
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

@@ -227,7 +227,7 @@ impl Loader {
                 "config.file",
                 format!("invalid TOML in {}: {err}", path.display()),
             )
-            .with_hint("run `spackle config check` after fixing the file")
+            .with_hint("check the TOML syntax and try again")
         })
     }
 
@@ -917,10 +917,7 @@ mod tests {
         // The repository's example config must parse into the current schema.
         let example = std::fs::read_to_string("../../config/example.toml").expect("example");
         let value: toml::Value = toml::from_str(&example).expect("parse example");
-        let mut config: Config = toml::Value::try_into(value).expect("schema");
-        // Example points at a managed-style setup but attach mode; validate
-        // the attach path only.
-        config.endpoint.mode = endpoint::EndpointMode::Attach;
+        let config: Config = toml::Value::try_into(value).expect("schema");
         config.validate().expect("example validates");
         assert_eq!(
             config.generation.active_profile, "balanced",

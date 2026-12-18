@@ -1,12 +1,3 @@
-//! The llama.cpp HTTP client: endpoint policy, probes, model listing, and
-//! streaming chat completions.
-//!
-//! Network discipline: endpoints are classified before any request —
-//! loopback by default, private LAN only with an explicit flag, public
-//! endpoints only when opted in and over https. Streaming requests carry
-//! no global timeout (local inference is slow), but connect and per-read
-//! windows are bounded.
-
 use std::time::Duration;
 
 use bytes::Bytes;

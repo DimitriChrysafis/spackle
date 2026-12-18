@@ -1,17 +1,3 @@
-//! `spackle-llamacpp` — the wire adapter for llama.cpp servers.
-//!
-//! This crate maps the wire-agnostic core (`spackle_core`) onto the exact
-//! HTTP surface a local `llama-server` exposes:
-//!
-//! - byte-safe incremental SSE parsing (`sse`),
-//! - llama.cpp 2.28 Chat Completions request/chunk shape (`wire`),
-//! - a policy-checked endpoint client (`client`),
-//! - the `InferenceTransport` implementation (`transport`).
-//!
-//! Endpoint discipline (inherited from the project rules): loopback by
-//! default, private LAN only with an explicit flag, public endpoints
-//! always rejected. No telemetry, no auto-update, offline first.
-
 #![forbid(unsafe_code)]
 
 pub mod client;

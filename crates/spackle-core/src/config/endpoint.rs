@@ -1,6 +1,3 @@
-//! Endpoint policy: llama.cpp must be reachable on loopback by default, on a
-//! private LAN only when explicitly allowed, and never on public endpoints.
-
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};

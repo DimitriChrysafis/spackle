@@ -1,10 +1,3 @@
-//! `spackle` — local llama.cpp coding-agent harness (CLI entry point).
-//!
-//! Commands:
-//! - `spackle doctor` — probe the attached server (non-mutating).
-//! - `spackle ask` — run one agent turn with the workspace tools, streaming
-//!   to the terminal, with approval prompts and a session journal.
-
 #![forbid(unsafe_code)]
 
 use std::collections::BTreeMap;
@@ -35,7 +28,7 @@ use spackle_tools::{WorkspaceRoot, standard_registry, standard_schemas};
 #[command(
     name = "spackle",
     version,
-    about = "Local llama.cpp coding agent. Offline by design: no cloud, no telemetry.",
+    about = "A terminal coding harness for llama.cpp and OpenAI-compatible models.",
     long_about = None
 )]
 struct Cli {
@@ -47,9 +40,9 @@ mod eval;
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Probe the attached llama.cpp server without modifying it.
+    /// Check the configured model server.
     Doctor(DoctorArgs),
-    /// Ask the model a single question (streamed to the terminal).
+    /// Run one coding task and stream the response.
     Ask(AskArgs),
     /// Run the task benchmark against the configured endpoint.
     Eval(eval::EvalArgs),
@@ -139,7 +132,7 @@ struct AskArgs {
 
     #[command(flatten)]
     endpoint: EndpointFlags,
-    /// Workspace directory to sandbox tools into (default: config or cwd).
+    /// Root for file tools and working directory for shell commands.
     #[arg(long)]
     workspace: Option<PathBuf>,
     /// Model name or alias served by the endpoint.

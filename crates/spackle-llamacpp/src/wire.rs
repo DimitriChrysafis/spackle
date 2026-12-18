@@ -1,22 +1,3 @@
-//! Mapping between the core domain model and llama.cpp's OpenAI-compatible
-//! Chat Completions wire protocol (verified against the vendored llama.cpp
-//! 2.28.2 server sources).
-//!
-//! Wire facts implemented here (from `offline/reference-src`):
-//! - Request: standard sampling fields plus `chat_template_kwargs`
-//!   (object of values; `enable_thinking` is parsed server-side),
-//!   `reasoning_effort` (string; "none" disables), and
-//!   `stream_options.include_usage`.
-//! - Stream delta: `content` (string), `reasoning_content` (string),
-//!   `tool_calls` (at most one entry per delta: optional `id`,
-//!   `function.name`, `function.arguments` as a *string fragment*; there is
-//!   no index field — a new `id`/`name` starts a new call).
-//! - Final chunk: `choices: []` plus `usage`
-//!   (`prompt_tokens`, `completion_tokens`,
-//!   `prompt_tokens_details.cached_tokens`) and `timings`
-//!   (`prompt_ms`, `predicted_ms`, `prompt_per_second`,
-//!   `predicted_per_second`).
-
 use std::collections::BTreeMap;
 
 use serde::Deserialize;

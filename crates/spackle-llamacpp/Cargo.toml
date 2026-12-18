@@ -1,10 +1,10 @@
 [package]
 name = "spackle-llamacpp"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.89"
-description = "llama.cpp server adapter: streaming SSE transport over the Chat Completions API with local-only endpoint policy"
-license = "MIT"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "llama.cpp server adapter: streaming SSE transport over the Chat Completions API"
+license.workspace = true
 publish = false
 
 [lib]
@@ -21,16 +21,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 url = { workspace = true }
-
-[dependencies.reqwest]
-version = "0.12"
-default-features = false
-features = [
-  "http2",
-  "json",
-  "rustls-tls",
-  "stream",
-]
+reqwest.workspace = true
 
 [dev-dependencies]
 axum = { workspace = true }
