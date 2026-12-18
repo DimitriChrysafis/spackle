@@ -23,12 +23,12 @@ fn tools(request: &Value) -> Vec<&str> {
         .collect()
 }
 
-async fn run<F, Fut>(
+async fn invoke<F, Fut>(
     workspace: &tempfile::TempDir,
     args: &[&str],
     input: &str,
     respond: F,
-) -> String
+) -> std::process::Output
 where
     F: Fn(Value) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = Value> + Send,
@@ -87,6 +87,20 @@ where
         .expect("stalled CLI")
         .unwrap();
     server.abort();
+    out
+}
+
+async fn run<F, Fut>(
+    workspace: &tempfile::TempDir,
+    args: &[&str],
+    input: &str,
+    respond: F,
+) -> String
+where
+    F: Fn(Value) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = Value> + Send,
+{
+    let out = invoke(workspace, args, input, respond).await;
     assert!(
         out.status.success(),
         "{}",
@@ -502,4 +516,93 @@ async fn require_edit_recovers_from_a_proposed_diff_and_only_prints_verified_out
         std::fs::read_to_string(workspace.path().join("file.txt")).unwrap(),
         "yes"
     );
+}
+
+#[tokio::test]
+async fn final_check_runs_independently_and_controls_exit_status() {
+    let workspace = tempfile::tempdir().unwrap();
+    let result=run(&workspace,&["ask","--require-edit","--yes","--json","--check","grep -q verified file.txt","make the file"],"",|body| async move {
+        if body["messages"].as_array().unwrap().len()==2 {
+            json!({"tool_calls":[call("w","write_file",json!({"path":"file.txt","content":"verified\n"}))]})
+        } else {
+            json!({"content":"wrote file"})
+        }
+    }).await;
+    let object: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(object["tools"][1]["name"], "run_command");
+    assert_eq!(object["tools"][1]["is_error"], false);
+    let output = invoke(
+        &workspace,
+        &["ask", "--yes", "--json", "--check", "exit 19", "check it"],
+        "",
+        |_| async { json!({"content":"all good"}) },
+    )
+    .await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("exit=19"));
+    let resumed = run(
+        &workspace,
+        &["ask", "--resume", "continue"],
+        "",
+        |body| async move {
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(
+                messages[4]["tool_calls"][0]["function"]["name"],
+                "run_command"
+            );
+            assert_eq!(messages[5]["role"], "tool");
+            assert_eq!(messages[6]["content"], "wrote file");
+            assert_eq!(messages[7]["content"], "continue");
+            json!({"content":"resumed"})
+        },
+    )
+    .await;
+    assert_eq!(resumed, "resumed\n");
+}
+
+#[tokio::test]
+async fn final_check_cannot_take_approval_from_a_pipe() {
+    let workspace = tempfile::tempdir().unwrap();
+    let output = invoke(
+        &workspace,
+        &["ask", "--check", "touch unexpected", "check"],
+        "yes\n",
+        |_| async { json!({"content":"all good"}) },
+    )
+    .await;
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("denied"));
+    assert!(!workspace.path().join("unexpected").exists());
+}
+
+#[tokio::test]
+async fn turn_timeout_interrupts_stalled_assigned_workers() {
+    let workspace = tempfile::tempdir().unwrap();
+    let output = invoke(
+        &workspace,
+        &[
+            "ask",
+            "--timeout",
+            "1",
+            "--delegate",
+            "stalled",
+            "--delegate",
+            "fast",
+            "review",
+        ],
+        "",
+        |body| async move {
+            if body["messages"][1]["content"] == "stalled" {
+                std::future::pending::<()>().await;
+            }
+            json!({"content":"report"})
+        },
+    )
+    .await;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("time budget"), "{stderr}");
+    assert!(stderr.contains("completed in"), "{stderr}");
 }

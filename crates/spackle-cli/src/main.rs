@@ -43,6 +43,8 @@ enum Command {
         json: bool,
         #[arg(long, conflicts_with_all=["read_only","no_tools","show_reasoning"], help="Require a successful edit_file or write_file call")]
         require_edit: bool,
+        #[arg(long, value_name="COMMAND",conflicts_with_all=["read_only","no_tools","show_reasoning"],help="Run a final shell check and fail if it does not pass")]
+        check: Option<String>,
     },
     /// Start a conversation in the current workspace.
     Chat(RunArgs),
@@ -238,7 +240,18 @@ async fn main() -> Result<()> {
             args,
             json,
             require_edit,
-        } => conversation::run(args, conversation::Mode::Ask { json, require_edit }).await,
+            check,
+        } => {
+            conversation::run(
+                args,
+                conversation::Mode::Ask {
+                    json,
+                    require_edit,
+                    check,
+                },
+            )
+            .await
+        }
         Command::Chat(args) => conversation::run(args, conversation::Mode::Chat).await,
         Command::Eval(args) => eval::run(args).await,
     }

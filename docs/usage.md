@@ -26,13 +26,26 @@ spackle ask --model my-model --resume "Add a test for an expired cookie."
 spackle ask --model my-model --read-only --json "Review the router for missing auth checks."
 ```
 
-`--json` prints one object with `response`, `model`, `steps`, and `tools`. Each tool entry includes its name, call ID, duration, and error flag. Diagnostics go to stderr. To require an actual change in a script, pass `--require-edit` to `ask`. It returns a nonzero status unless `edit_file` or `write_file` succeeds. Spackle gives the model one more chance within its step budget if it only proposes an edit. It skips that retry if a file change was already attempted. Shell commands alone do not count as file edits. Set `--max-steps` to cap model calls and `--timeout` to limit a turn in seconds.
+`--json` prints one object with `response`, `model`, `steps`, and `tools`. Each tool entry includes its name, call ID, duration, and error flag. Diagnostics go to stderr. Use `--max-steps` to limit model calls and `--timeout` to limit a turn in seconds.
+
+## Verify a change
+
+```sh
+spackle ask --require-edit --check "npm test" \
+  --delegate "Trace the save button click handler" \
+  --delegate "Find the tests for submitting a form twice" \
+  "Disable Save while a request is pending."
+```
+
+- `--require-edit` requires a successful `edit_file` or `write_file` call. If the model only suggests a patch, Spackle gives it one more chance within the step budget. A denied edit does not trigger that retry.
+- `--check` runs your command in the workspace after the model finishes. It follows the normal approval policy. A denied, failed, or timed-out check makes Spackle exit with an error. File changes remain on disk for inspection.
+- Both flags hold the final answer until the requested conditions pass. With piped input, Spackle denies actions that need approval. In a trusted environment, `--yes` approves all tool actions, including those requested by the model.
 
 ## Sub-agents
 
 `--subagents N` lets the model delegate up to N tasks per turn, from one to four. Delegation is off by default. Independent calls in the same batch run concurrently. Each worker starts with its own assignment and the project instructions. It can list, search, and read files. The parent gets each report, the paths the worker read and up to 2 KiB of short source excerpts. The parent still has to read any file it wants to edit.
 
-To assign tasks directly, repeat `--delegate`. The workers run before the first parent response. The assignments count toward `--subagents` if you also set a limit. In chat they run once.
+To assign tasks directly, repeat `--delegate`. The workers run in parallel before the first parent response. The assignments count toward `--subagents` if you also set a limit. In chat they run once.
 
 ```sh
 spackle ask --read-only \
@@ -47,7 +60,7 @@ Workers cannot edit files, run commands, approve restricted reads, or spawn more
 
 - Copy [the example config](../config/example.toml) to `.spackle/config.toml`. Put instructions in `.spackle/instructions.md`. If absent, Spackle reads a regular `AGENTS.md` file of up to 64 KiB at the workspace root.
 - Use `--profile fast`, `balanced`, or `deep` to switch generation settings. Private LAN connections require `--allow-private-lan`. Public connections require HTTPS and `--allow-public-endpoint`. Use `--api-key-env` to name an environment variable holding a bearer token.
-- Spackle journals messages and tool results locally per workspace. Clearing a conversation resets what gets resumed. Older records stay on disk. Use `--no-journal` to skip saving a session.
+- Spackle journals messages and tool results locally per workspace. Clearing a conversation resets what gets resumed. Older records stay on disk. If an interrupted write leaves an incomplete last record, Spackle saves the fragment in a separate `.partial` file on the next write. Use `--no-journal` to skip saving a session.
 
 File tools resolve paths inside the workspace. The agent must read an existing file before editing it. By default, Spackle asks before writes and denies commands it classifies as destructive or networked. Shell commands run with your user permissions. The command classifier is a heuristic and the workspace directory is not an OS sandbox. Use `--yes` only when you trust the task and repository.
 

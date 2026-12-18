@@ -489,11 +489,17 @@ pub async fn run_turn(
         session_id,
         transcript,
         user_message,
-        Vec::new(),
+        TurnTools::default(),
         cancel,
         stream_events,
     )
     .await
+}
+
+#[derive(Default)]
+pub struct TurnTools {
+    pub initial: Vec<ToolCall>,
+    pub check: Option<ToolCall>,
 }
 
 pub async fn run_turn_with_tools(
@@ -501,7 +507,7 @@ pub async fn run_turn_with_tools(
     session_id: &str,
     transcript: &mut Vec<Message>,
     user_message: Message,
-    initial_calls: Vec<ToolCall>,
+    tools: TurnTools,
     cancel: CancellationToken,
     stream_events: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
 ) -> Result<TurnOutcome, AgentError> {
@@ -517,7 +523,7 @@ pub async fn run_turn_with_tools(
         biased;
         _ = cancel.cancelled() => Err("cancelled by user".to_owned()),
         _ = deadline => Err("turn exceeded its time budget".to_owned()),
-        result = run_steps(context, transcript, initial_calls, &cancel, stream_events, &mut events) => result,
+        result = run_steps(context, transcript, tools, &cancel, stream_events, &mut events) => result,
     };
     match result {
         Ok((final_text, steps)) => {
@@ -548,12 +554,16 @@ pub async fn run_turn_with_tools(
 async fn run_steps(
     context: &TurnContext<'_>,
     transcript: &mut Vec<Message>,
-    initial_calls: Vec<ToolCall>,
+    tools: TurnTools,
     cancel: &CancellationToken,
     stream_events: tokio::sync::mpsc::UnboundedSender<StreamEvent>,
     events: &mut Vec<AgentEvent>,
 ) -> Result<(String, u32), String> {
     let mut detector = RepeatedCallDetector::new(context.config.repeated_call_limit);
+    let TurnTools {
+        initial: initial_calls,
+        check,
+    } = tools;
     if !initial_calls.is_empty() {
         transcript.push(Message::assistant(
             String::new(),
@@ -653,6 +663,20 @@ async fn run_steps(
                     continue;
                 }
                 return Err("no successful edit_file or write_file call".into());
+            }
+        }
+        if tool_calls.is_empty()
+            && let Some(check) = &check
+        {
+            let calls = std::slice::from_ref(check);
+            transcript.push(Message::assistant(String::new(), None, calls.to_vec()));
+            run_batch(context, transcript, calls, &mut detector, events, cancel).await?;
+            match transcript.last().and_then(|message| message.blocks.first()) {
+                Some(crate::message::ContentBlock::ToolResult(result)) if !result.is_error => {}
+                Some(crate::message::ContentBlock::ToolResult(result)) => {
+                    return Err(format!("check failed: {}", result.output));
+                }
+                _ => return Err("check returned no result".into()),
             }
         }
         let assistant = Message::assistant(

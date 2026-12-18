@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail};
 use rustyline::{DefaultEditor, error::ReadlineError};
 use spackle_core::agent::{
     AllowAllGate, ApprovalGate, DenyAllGate, LoopConfig, SamplingParams, StreamEvent,
-    ToolDefinition, ToolRegistry, TurnContext, run_turn_with_tools,
+    ToolDefinition, ToolRegistry, TurnContext, TurnTools, run_turn_with_tools,
 };
 use spackle_core::cancel::CancellationToken;
 use spackle_core::config::LoadedConfig;
@@ -22,7 +22,11 @@ use super::{
 };
 
 pub enum Mode {
-    Ask { json: bool, require_edit: bool },
+    Ask {
+        json: bool,
+        require_edit: bool,
+        check: Option<String>,
+    },
     Chat,
 }
 
@@ -196,15 +200,21 @@ pub async fn run(mut args: RunArgs, mode: Mode) -> Result<()> {
     if args.subagent_model.is_some() && args.delegate.is_empty() && args.subagents.is_none() {
         bail!("--subagent-model needs --subagents or --delegate");
     }
-    let chat = matches!(mode, Mode::Chat);
-    let json = matches!(mode, Mode::Ask { json: true, .. });
-    let require_edit = matches!(
-        mode,
+    let (chat, json, require_edit, check) = match mode {
         Mode::Ask {
-            require_edit: true,
-            ..
-        }
-    );
+            json,
+            require_edit,
+            check,
+        } => (false, json, require_edit, check),
+        Mode::Chat => (true, false, false, None),
+    };
+    if check
+        .as_deref()
+        .is_some_and(|command| command.trim().is_empty())
+    {
+        bail!("--check needs a command");
+    }
+    let buffered = require_edit || check.is_some();
     let mut initial = (!args.prompt.is_empty()).then(|| args.prompt.join(" "));
     if !chat && initial.as_deref().is_none_or(|s| s.trim().is_empty()) {
         bail!("spackle ask needs a prompt");
@@ -297,7 +307,10 @@ pub async fn run(mut args: RunArgs, mode: Mode) -> Result<()> {
             }
         }
 
-        let (registry, tools_schema, system_prompt) = harness.tools(&args);
+        let (registry, tools_schema, mut system_prompt) = harness.tools(&args);
+        if check.is_some() {
+            system_prompt.push_str("\nSpackle will run a separate verification command after your answer. Describe the change and leave the final check to Spackle.");
+        }
         let context = TurnContext {
             transport: &harness.transport,
             tools: &registry,
@@ -312,7 +325,7 @@ pub async fn run(mut args: RunArgs, mode: Mode) -> Result<()> {
             },
         };
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        let printer = tokio::spawn(print_stream(rx, json, require_edit, args.show_reasoning));
+        let printer = tokio::spawn(print_stream(rx, json, buffered, args.show_reasoning));
 
         let cancel = CancellationToken::new();
         let signal = tokio::spawn({
@@ -335,19 +348,30 @@ pub async fn run(mut args: RunArgs, mode: Mode) -> Result<()> {
                 arguments: serde_json::json!({"task":task}),
             })
             .collect();
+        let turn_tools = TurnTools {
+            initial: initial_calls,
+            check: check.as_ref().map(|command| ToolCall {
+                id: format!("check_{}", &user.id[..8]),
+                name: "run_command".into(),
+                arguments: serde_json::json!({"command":command}),
+            }),
+        };
         let outcome = run_turn_with_tools(
             &context,
             session_id.as_str(),
             &mut transcript.messages,
             user,
-            initial_calls,
+            turn_tools,
             cancel,
             tx,
         )
         .await;
         signal.abort();
         printer.await?;
-        if !json && !require_edit {
+        if outcome.is_ok() && check.is_some() {
+            eprintln!("check passed");
+        }
+        if !json && !buffered {
             println!();
         }
 
@@ -377,7 +401,7 @@ pub async fn run(mut args: RunArgs, mode: Mode) -> Result<()> {
                 );
             }
             Ok(outcome) => {
-                if require_edit {
+                if buffered {
                     println!("{}", outcome.final_text);
                 }
                 eprintln!(
@@ -402,11 +426,11 @@ pub async fn run(mut args: RunArgs, mode: Mode) -> Result<()> {
 async fn print_stream(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<StreamEvent>,
     json: bool,
-    require_edit: bool,
+    buffered: bool,
     show_reasoning: bool,
 ) {
     while let Some(event) = rx.recv().await {
-        if json || (require_edit && matches!(event, StreamEvent::TextDelta { .. })) {
+        if json || (buffered && matches!(event, StreamEvent::TextDelta { .. })) {
             continue;
         }
         let mut out = std::io::stdout();

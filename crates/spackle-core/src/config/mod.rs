@@ -589,31 +589,6 @@ pub fn platform_state_dir() -> PathBuf {
 mod tests {
     use super::*;
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn path(&self) -> &Path {
-            &self.0
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn tempdir() -> TempDir {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("time")
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("spackle-cfg-test-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        TempDir(dir)
-    }
-
     fn loader(
         config_dir: &std::path::Path,
         state_dir: &std::path::Path,
@@ -632,7 +607,7 @@ mod tests {
 
     #[test]
     fn defaults_load_and_validate() {
-        let temp = tempdir();
+        let temp = tempfile::tempdir().unwrap();
         let loaded = loader(temp.path(), temp.path(), temp.path())
             .load()
             .expect("defaults validate");
@@ -644,7 +619,7 @@ mod tests {
 
     #[test]
     fn global_file_is_loaded() {
-        let temp = tempdir();
+        let temp = tempfile::tempdir().unwrap();
         let config_dir = temp.path().join("config");
         std::fs::create_dir_all(&config_dir).expect("dir");
         std::fs::write(
@@ -666,7 +641,7 @@ mod tests {
 
     #[test]
     fn project_overrides_global() {
-        let temp = tempdir();
+        let temp = tempfile::tempdir().unwrap();
         let config_dir = temp.path().join("config");
         std::fs::create_dir_all(&config_dir).expect("dir");
         std::fs::write(
@@ -701,7 +676,7 @@ mod tests {
 
     #[test]
     fn project_discovery_walks_upward() {
-        let temp = tempdir();
+        let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         std::fs::create_dir_all(project.join(".spackle")).expect("dir");
         std::fs::write(
@@ -720,7 +695,7 @@ mod tests {
 
     #[test]
     fn env_overrides_project() {
-        let temp = tempdir();
+        let temp = tempfile::tempdir().unwrap();
         let config_dir = temp.path().join("config");
         std::fs::create_dir_all(&config_dir).expect("dir");
         std::fs::write(
@@ -753,7 +728,7 @@ mod tests {
 
     #[test]
     fn cli_overrides_env() {
-        let temp = tempdir();
+        let temp = tempfile::tempdir().unwrap();
         let mut env = HashMap::new();
         env.insert("SPACKLE_AGENT_MODEL".to_owned(), "env-model".to_owned());
         let mut cli = BTreeMap::new();
@@ -781,7 +756,7 @@ mod tests {
 
     #[test]
     fn unknown_keys_are_rejected_with_names() {
-        let temp = tempdir();
+        let temp = tempfile::tempdir().unwrap();
         let config_dir = temp.path().join("config");
         std::fs::create_dir_all(&config_dir).expect("dir");
         std::fs::write(
@@ -800,7 +775,7 @@ mod tests {
 
     #[test]
     fn invalid_types_are_rejected() {
-        let temp = tempdir();
+        let temp = tempfile::tempdir().unwrap();
         let config_dir = temp.path().join("config");
         std::fs::create_dir_all(&config_dir).expect("dir");
         std::fs::write(
@@ -816,7 +791,7 @@ mod tests {
 
     #[test]
     fn env_parse_failures_report_the_variable() {
-        let temp = tempdir();
+        let temp = tempfile::tempdir().unwrap();
         let mut env = HashMap::new();
         env.insert(
             "SPACKLE_AGENT_MAX_STEPS".to_owned(),
@@ -838,7 +813,7 @@ mod tests {
 
     #[test]
     fn llamacpp_arg_variables_warn() {
-        let temp = tempdir();
+        let temp = tempfile::tempdir().unwrap();
         let mut env = HashMap::new();
         env.insert("LLAMA_ARG_N_GPU_LAYERS".to_owned(), "99".to_owned());
         let loaded = Loader {
@@ -864,7 +839,7 @@ mod tests {
 
     #[test]
     fn save_is_atomic_and_keeps_one_backup() {
-        let temp = tempdir();
+        let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("nested").join("config.toml");
         let first = Config {
             endpoint: EndpointConfig {

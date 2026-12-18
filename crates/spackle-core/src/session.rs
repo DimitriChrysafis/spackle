@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -107,7 +107,7 @@ impl std::str::FromStr for SessionId {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if s.starts_with("ws-") && s.len() == 19 {
+        if s.starts_with("ws-") && s.len() == 19 && s[3..].bytes().all(|b| b.is_ascii_hexdigit()) {
             Ok(Self(s.to_owned()))
         } else {
             Err(format!(
@@ -132,7 +132,25 @@ pub enum SessionError {
 pub struct SessionStore {
     session_id: SessionId,
     path: PathBuf,
-    next_seq: u64,
+}
+
+fn last_line(file: &mut std::fs::File, end: u64) -> std::io::Result<Vec<u8>> {
+    let mut start = end;
+    let mut buffer = [0; 4096];
+    while start > 0 {
+        let len = start.min(buffer.len() as u64) as usize;
+        start -= len as u64;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buffer[..len])?;
+        if let Some(i) = buffer[..len].iter().rposition(|&byte| byte == b'\n') {
+            start += i as u64 + 1;
+            break;
+        }
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut line = vec![0; (end - start) as usize];
+    file.read_exact(&mut line)?;
+    Ok(line)
 }
 
 impl SessionStore {
@@ -140,25 +158,7 @@ impl SessionStore {
     pub fn open(sessions_dir: &Path, session_id: SessionId) -> Result<Self, SessionError> {
         std::fs::create_dir_all(sessions_dir)?;
         let path = sessions_dir.join(session_id.journal_file_name());
-        let next_seq = if path.exists() {
-            // Resume: seq = 1 + max stored seq (scan is cheap; journals are bounded).
-            let file = std::fs::File::open(&path)?;
-            let reader = BufReader::new(file);
-            let mut max: u64 = 0;
-            for line in reader.lines().map_while(std::result::Result::ok) {
-                if let Ok(record) = serde_json::from_str::<SessionRecord>(&line) {
-                    max = max.max(record.seq);
-                }
-            }
-            max + 1
-        } else {
-            0
-        };
-        Ok(Self {
-            session_id,
-            path,
-            next_seq,
-        })
+        Ok(Self { session_id, path })
     }
 
     /// The journal path (for tests and diagnostics).
@@ -169,20 +169,77 @@ impl SessionStore {
 
     /// Append a record; assigns and returns its sequence number.
     pub fn append(&mut self, mut record: SessionRecord) -> Result<u64, SessionError> {
-        record.seq = self.next_seq;
-        self.next_seq += 1;
-        let mut line = serde_json::to_vec(&record)?;
-        line.push(b'\n');
         let mut options = std::fs::OpenOptions::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.create(true).append(true).open(&self.path)?;
+        let mut file = options
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&self.path)?;
+        file.lock()?;
+        record.seq = self.next_sequence(&mut file)?;
+        let mut line = serde_json::to_vec(&record)?;
+        line.push(b'\n');
         file.write_all(&line)?;
         file.sync_all()?;
         Ok(record.seq)
+    }
+
+    fn next_sequence(&self, file: &mut std::fs::File) -> Result<u64, SessionError> {
+        let mut end = file.metadata()?.len();
+        if end == 0 {
+            return Ok(0);
+        }
+        file.seek(SeekFrom::Start(end - 1))?;
+        let mut byte = [0];
+        file.read_exact(&mut byte)?;
+        if byte[0] != b'\n' {
+            let tail = last_line(file, end)?;
+            if serde_json::from_slice::<SessionRecord>(&tail).is_ok() {
+                file.write_all(b"\n")?;
+                end += 1;
+            } else {
+                let backup = self
+                    .path
+                    .with_extension(format!("{}.partial", uuid::Uuid::new_v4()));
+                let mut options = std::fs::OpenOptions::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut saved = options.create_new(true).write(true).open(&backup)?;
+                saved.write_all(&tail)?;
+                saved.sync_all()?;
+                end -= tail.len() as u64;
+                file.set_len(end)?;
+                eprintln!("saved incomplete journal record to {}", backup.display());
+            }
+        }
+        while end > 0 {
+            let line = last_line(file, end - 1)?;
+            end -= line.len() as u64 + 1;
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            #[derive(Deserialize)]
+            struct Header {
+                seq: u64,
+            }
+            let header: Header = serde_json::from_slice(&line)?;
+            return header
+                .seq
+                .checked_add(1)
+                .ok_or_else(|| SessionError::InvalidRecord {
+                    seq: header.seq,
+                    reason: "sequence overflow".into(),
+                });
+        }
+        Ok(0)
     }
 
     pub fn append_turn(
@@ -224,31 +281,31 @@ impl SessionStore {
     /// Read all valid records (skips a torn trailing line safely).
     pub fn read_all(&self) -> Result<Vec<SessionRecord>, SessionError> {
         let file = std::fs::File::open(&self.path)?;
-        let reader = BufReader::new(file);
-        let lines: Vec<String> = reader.lines().collect::<std::result::Result<_, _>>()?;
+        file.lock_shared()?;
+        let mut reader = BufReader::new(file);
         let mut out = Vec::new();
-        for (index, line) in lines.iter().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            match serde_json::from_str::<SessionRecord>(line) {
-                Ok(record) => out.push(record),
-                Err(err) => {
-                    // Tolerate one torn trailing line (crash mid-write); fail on
-                    // anything else to keep the journal trustworthy.
-                    if index + 1 == lines.len() {
+        let mut line = Vec::new();
+        let mut index = 0;
+        while reader.read_until(b'\n', &mut line)? != 0 {
+            index += 1;
+            if !line.iter().all(u8::is_ascii_whitespace) {
+                match serde_json::from_slice(&line) {
+                    Ok(record) => out.push(record),
+                    Err(_) if !line.ends_with(b"\n") => {
                         eprintln!(
-                            "spackle: warning: skipping torn journal line {index} in {}: {err}",
+                            "skipping incomplete journal record in {}",
                             self.path.display()
                         );
-                    } else {
+                    }
+                    Err(err) => {
                         return Err(SessionError::InvalidRecord {
-                            seq: index as u64,
+                            seq: index,
                             reason: err.to_string(),
                         });
                     }
                 }
             }
+            line.clear();
         }
         Ok(out)
     }
@@ -541,9 +598,9 @@ mod tests {
 
     #[test]
     fn append_and_read_back() {
-        let dir = tempfile_dir();
+        let dir = tempfile::tempdir().unwrap();
         let id = SessionId::from_workspace(Path::new("/tmp/ws"));
-        let mut store = SessionStore::open(&dir, id.clone()).unwrap();
+        let mut store = SessionStore::open(dir.path(), id.clone()).unwrap();
         let mut rec = SessionRecord::new(&id, SessionRecordKind::Message);
         rec.role = Some("user".into());
         rec.content = Some("hello".into());
@@ -570,9 +627,9 @@ mod tests {
     #[test]
     fn resume_preserves_tool_batches_and_ignores_failed_turns() {
         use crate::message::ToolCall;
-        let dir = tempfile_dir();
-        let id = SessionId::from_workspace(&dir);
-        let mut store = SessionStore::open(&dir, id.clone()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let id = SessionId::from_workspace(dir.path());
+        let mut store = SessionStore::open(dir.path(), id.clone()).unwrap();
         let done = [AgentEvent::turn_completed(id.as_str(), 2)];
         let calls: Vec<_> = ["a", "b"]
             .into_iter()
@@ -624,23 +681,28 @@ mod tests {
 
     #[test]
     fn resume_continues_sequence() {
-        let dir = tempfile_dir();
+        let dir = tempfile::tempdir().unwrap();
         let id = SessionId::from_workspace(Path::new("/tmp/ws"));
         {
-            let mut store = SessionStore::open(&dir, id.clone()).unwrap();
+            let mut store = SessionStore::open(dir.path(), id.clone()).unwrap();
             let mut rec = SessionRecord::new(&id, SessionRecordKind::Message);
             rec.content = Some("x".into());
             store.append(rec).unwrap();
         }
-        let store = SessionStore::open(&dir, id.clone()).unwrap();
-        assert_eq!(store.next_seq, 1);
+        let mut store = SessionStore::open(dir.path(), id.clone()).unwrap();
+        assert_eq!(
+            store
+                .append(SessionRecord::new(&id, SessionRecordKind::Meta))
+                .unwrap(),
+            1
+        );
     }
 
     #[test]
     fn torn_trailing_line_is_skipped_with_warning() {
-        let dir = tempfile_dir();
+        let dir = tempfile::tempdir().unwrap();
         let id = SessionId::from_workspace(Path::new("/tmp/ws"));
-        let mut store = SessionStore::open(&dir, id.clone()).unwrap();
+        let mut store = SessionStore::open(dir.path(), id.clone()).unwrap();
         let mut rec = SessionRecord::new(&id, SessionRecordKind::Message);
         rec.content = Some("ok".into());
         store.append(rec).unwrap();
@@ -654,18 +716,53 @@ mod tests {
 
         let records = store.read_all().unwrap();
         assert_eq!(records.len(), 1);
+        drop(file);
+        let seq = store
+            .append(SessionRecord::new(&id, SessionRecordKind::Meta))
+            .unwrap();
+        assert_eq!(seq, 1);
+        assert_eq!(store.read_all().unwrap().len(), 2);
+        let backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|e| e == "partial"))
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(backup)
+                .unwrap()
+                .starts_with("{\"seq\": 1")
+        );
     }
 
-    fn tempfile_dir() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "spackle-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    #[test]
+    fn independent_handles_preserve_large_unterminated_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = SessionId::from_workspace(dir.path());
+        let mut first = SessionStore::open(dir.path(), id.clone()).unwrap();
+        let mut second = SessionStore::open(dir.path(), id.clone()).unwrap();
+        let mut rec = SessionRecord::new(&id, SessionRecordKind::Message);
+        rec.content = Some("δ".repeat(5000));
+        first.append(rec).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(first.path())
+            .unwrap();
+        file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+        assert_eq!(
+            second
+                .append(SessionRecord::new(&id, SessionRecordKind::Meta))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            first
+                .append(SessionRecord::new(&id, SessionRecordKind::Meta))
+                .unwrap(),
+            2
+        );
+        let records = first.read_all().unwrap();
+        assert_eq!(records.len(), 3);
+        assert_eq!(records[0].content.as_deref().unwrap().chars().count(), 5000);
     }
 }
